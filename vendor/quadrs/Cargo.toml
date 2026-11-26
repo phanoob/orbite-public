@@ -1,0 +1,22 @@
+# Copie locale de quadrs 1.0.0 (MIT, vidstige) : ajout des arêtes vives et des coins
+# comme contraintes du champ (option crease_angle).
+[package]
+name = "quadrs"
+version = "1.0.0"
+edition = "2021"
+description = "Experimental quad remeshing library and tools based on Instant Meshes"
+documentation = "https://docs.rs/quadrs"
+readme = "README.md"
+repository = "https://github.com/vidstige/quadrs"
+license = "MIT"
+keywords = ["mesh", "geometry", "remeshing", "quad"]
+categories = ["graphics", "algorithms"]
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "src/**/*.rs",
+]
+
+[dependencies]
+glam = { version = "0.32.1", default-features = false, features = ["std"] }

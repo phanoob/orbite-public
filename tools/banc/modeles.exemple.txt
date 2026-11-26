@@ -1,0 +1,3 @@
+# Un chemin de modèle 3D par ligne (STL, OBJ, GLB, 3MF, STEP...).
+# Copier ce fichier en modeles.txt et y mettre vos propres modèles.
+C:/chemin/vers/modele.stl
