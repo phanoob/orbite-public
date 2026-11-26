@@ -165,7 +165,7 @@ impl App {
             }
         });
         if job.finished.is_some() && job.out_dir.is_dir() && ui.button("Ouvrir le dossier des réparés").clicked() {
-            let _ = std::process::Command::new("explorer").arg(&job.out_dir).spawn();
+            super::open_folder(&job.out_dir);
         }
     }
 }

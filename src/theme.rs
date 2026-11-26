@@ -84,7 +84,8 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-/// Utilise Segoe UI (Windows) si elle est disponible, pour un rendu plus fin.
+/// Utilise Segoe UI (Windows) si elle est disponible, pour un rendu plus fin ; sinon (Mac, Linux)
+/// les polices d'egui.
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let candidates = [

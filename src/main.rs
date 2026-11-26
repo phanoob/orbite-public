@@ -58,6 +58,11 @@ fn main() -> eframe::Result {
         }
         std::process::exit(r.is_err() as i32);
     }
+    #[cfg(not(windows))]
+    if args.first().is_some_and(|a| a == "--register" || a == "--unregister") {
+        eprintln!("--register et --unregister ne servent que sous Windows (explorateur de fichiers).");
+        std::process::exit(1);
+    }
     let open = args.first().map(std::path::PathBuf::from);
 
     // Carte graphique la plus puissante, et limites du matériel pour les gros modèles

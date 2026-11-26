@@ -214,6 +214,16 @@ cargo build --release
 
 L'exécutable se trouve dans `target/release/orbite.exe`. L'icône (`assets/`) a été dessinée avec VectorCraft (source `icon.vectorcraft`).
 
+### Mac et Linux
+
+Prévu pour Mac et Linux, mais pas encore essayé sur ces systèmes. Même commande ; l'exécutable s'appelle `target/release/orbite`.
+
+- Affichage par Metal (Mac) ou Vulkan / OpenGL (Linux), au lieu de DirectX 12.
+- Les miniatures et « Ouvrir avec » (`--register`) sont propres à l'explorateur Windows : la bibliothèque `thumbs` est vide ailleurs.
+- *Envoyer au trancheur* trouve les applications de `/Applications` sur Mac ; sous Linux, les AppImage et dossiers de `~/Applications`, `/opt` et `~/.local/bin`, les raccourcis Flatpak, et `prusa-slicer`, `cura`, `orca-slicer`, `bambu-studio`… dans le `PATH`. Sinon, choisir le programme à la main.
+- Les dossiers s'ouvrent avec le Finder (`open`) ou le gestionnaire de fichiers (`xdg-open`).
+- Sous Linux, il faut les bibliothèques de fenêtre habituelles (X11 ou Wayland, `libxkbcommon`) et un pilote Vulkan ou OpenGL.
+
 Les tests de contrôle, réparation, mesure, gestion des morceaux et export FBX s'exécutent avec `cargo test --release -p orbite`. Ils couvrent notamment les coutures d'attributs, les ouvertures partielles, les microvolumes attachés, la séparation des contacts, les croisements et recouvrements coplanaires, le contrôle partiel, les cavités d'une reconstruction, une nappe repliée, le transfert des couleurs et textures et la borne mémoire de la grille. La correction locale est vérifiée sur des volumes croisés, coplanaires ou repliés, avec conservation des faces et attributs hors zone, des quads et des textures ; les contacts par sommet et par arête ont des cas dédiés, ainsi que leur combinaison avec des volumes croisés et la conservation exacte des attributs sur une pièce distante. Les parcours des vrais boutons egui sont exécutés sans fenêtre : séparation des onglets Modèle/Retouche, sélection et gestion des morceaux, exports, bouton Réparer unique, analyse complète avant réparation, correction locale/annulation, mesure par deux clics dans le viewport, puis redimensionnement uniforme/annulation. Le calcul 2 mm vers 3 mm est vérifié en unités millimétriques et glTF. Les FBX sont relus par un lecteur indépendant pour vérifier les quads, dimensions, axes, normales, couleurs, UV et images intégrées.
 
 ## Performances

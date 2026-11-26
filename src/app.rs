@@ -3037,6 +3037,7 @@ fn fmt_ms(ms: f64) -> String {
     }
 }
 
+/// Montre le fichier dans le gestionnaire de fichiers (sélectionné sous Windows et sur Mac).
 fn reveal_in_explorer(p: &Path) {
     #[cfg(windows)]
     {
@@ -3044,10 +3045,26 @@ fn reveal_in_explorer(p: &Path) {
             .arg(format!("/select,{}", p.display()))
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Some(d) = p.parent() {
             let _ = std::process::Command::new("xdg-open").arg(d).spawn();
         }
     }
+}
+
+/// Ouvre un dossier dans le gestionnaire de fichiers.
+pub(crate) fn open_folder(dir: &Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
 }

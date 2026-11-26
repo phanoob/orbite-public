@@ -25,6 +25,34 @@ const KNOWN: &[(&str, &str)] = &[
     ("Bambu Studio", "bambu"),
 ];
 
+/// Linux : nom exact du programme des trancheurs installés par le gestionnaire de paquets.
+const LINUX_PROGRAMS: &[(&str, &str)] = &[
+    ("PrusaSlicer", "prusa-slicer"),
+    ("UltiMaker Cura", "cura"),
+    ("OrcaSlicer", "orca-slicer"),
+    ("Bambu Studio", "bambu-studio"),
+    ("CHITUBOX", "chitubox"),
+    ("Lychee Slicer", "lycheeslicer"),
+];
+
+/// Un programme qu'on peut lancer : un .exe sous Windows ; ailleurs un fichier exécutable
+/// (programme, AppImage).
+fn is_program(p: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        p.is_file()
+    }
+}
+
 /// Réglages gardés d'une session à l'autre.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -75,8 +103,18 @@ pub fn detect() -> Vec<(String, PathBuf)> {
         roots.push(Path::new(&local).join("Programs"));
     }
     roots.push(PathBuf::from("/Applications"));
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(Path::new(&home).join("Applications"));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        roots.push(home.join("Applications"));
+    }
+    // Linux : AppImage et installations dans /opt, raccourcis Flatpak.
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        roots.push(PathBuf::from("/opt"));
+        roots.push(PathBuf::from("/var/lib/flatpak/exports/bin"));
+        if let Some(home) = &home {
+            roots.push(home.join(".local/bin"));
+            roots.push(home.join(".local/share/flatpak/exports/bin"));
+        }
     }
     roots.sort();
     roots.dedup();
@@ -87,8 +125,20 @@ pub fn detect() -> Vec<(String, PathBuf)> {
             let dir = e.path();
             let name = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let Some((label, key)) = KNOWN.iter().find(|(_, key)| name.replace(' ', "").contains(key)) else { continue };
-            if let Some(program) = program_in(&dir, key) {
+            // Un programme posé tel quel (AppImage, raccourci Flatpak), ou son dossier d'installation.
+            let program = if dir.is_file() { is_program(&dir).then(|| dir.clone()) } else { program_in(&dir, key) };
+            if let Some(program) = program {
                 found.push((label.to_string(), program));
+            }
+        }
+    }
+    // Linux : trancheurs installés par le gestionnaire de paquets, cherchés par leur nom exact
+    // (un mot comme « orca » désigne aussi d'autres programmes).
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for (label, name) in LINUX_PROGRAMS {
+            if let Some(p) = std::env::split_paths(&path).map(|d| d.join(name)).find(|p| is_program(p)) {
+                found.push((label.to_string(), p));
             }
         }
     }
@@ -98,7 +148,8 @@ pub fn detect() -> Vec<(String, PathBuf)> {
 }
 
 /// Le programme d'un trancheur dans son dossier d'installation : une application macOS telle
-/// quelle, sinon un exécutable dont le nom contient `key`, jusqu'à deux sous-dossiers plus bas.
+/// quelle, sinon un exécutable (.exe sous Windows) dont le nom contient `key`, jusqu'à deux
+/// sous-dossiers plus bas.
 fn program_in(dir: &Path, key: &str) -> Option<PathBuf> {
     if dir.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")) {
         return Some(dir.to_path_buf());
@@ -115,7 +166,7 @@ fn program_in(dir: &Path, key: &str) -> Option<PathBuf> {
                 }
                 continue;
             }
-            let is_exe = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
+            let is_exe = is_program(&p);
             let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase().replace([' ', '-', '_'], "")).unwrap_or_default();
             let helper = ["uninst", "update", "crash", "helper", "console", "gcodeviewer"].iter().any(|w| stem.contains(w));
             if is_exe && stem.contains(key) && !helper && best.as_ref().is_none_or(|b| p.components().count() < b.components().count()) {
@@ -280,6 +331,8 @@ mod tests {
         assert_eq!(slicer_name(Path::new(r"C:\Program Files\LycheeSlicer\LycheeSlicer.exe")), "Lychee Slicer");
         assert_eq!(slicer_name(Path::new(r"C:\Program Files\CHITUBOX\CHITUBOX.exe")), "CHITUBOX");
         assert_eq!(slicer_name(Path::new("/Applications/PrusaSlicer.app")), "PrusaSlicer");
+        // Les barres obliques inverses ne séparent les dossiers que sous Windows.
+        #[cfg(windows)]
         assert_eq!(slicer_name(Path::new(r"D:\Outils\MonTrancheur.exe")), "MonTrancheur");
     }
 
@@ -290,6 +343,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for f in ["prusa-slicer-console.exe", "prusa-gcodeviewer.exe", "unins000.exe", "prusa-slicer.exe"] {
             std::fs::write(dir.join(f), b"").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let found = program_in(&root.join("Prusa3D"), "prusa");
         std::fs::remove_dir_all(&root).ok();

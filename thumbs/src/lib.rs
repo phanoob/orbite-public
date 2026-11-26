@@ -4,6 +4,8 @@
 //! d'elle, et ne fait que transformer le résultat en image pour l'explorateur. Un modèle
 //! illisible ou trop lent ne peut donc pas bloquer ni faire planter l'explorateur.
 
+// Gestionnaire propre à Windows : sur Mac et Linux, la bibliothèque est vide.
+#![cfg(windows)]
 #![allow(non_snake_case)]
 // Le lieur demande « PRIVATE » pour les fonctions COM exportées : sans effet ici
 #![allow(linker_messages)]
