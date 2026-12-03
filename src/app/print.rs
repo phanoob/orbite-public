@@ -379,7 +379,7 @@ impl App {
         if !Arc::ptr_eq(&of, &m) {
             return;
         }
-        let up = m.shown_up(self.s.up);
+        let up = m.print_up(self.s.up);
         let mut apply = None;
         egui::Grid::new("orientation").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
             ui.label(RichText::new("Actuelle").color(theme::WEAK));
@@ -430,7 +430,7 @@ impl App {
 
     pub(super) fn start_orientation(&mut self, ctx: &egui::Context) {
         let Some(model) = self.model.clone() else { return };
-        let up = model.shown_up(self.s.up);
+        let up = model.print_up(self.s.up);
         // Côté tourné vers l'écran, dans le repère du fichier
         let clean = self.orientation.clean_side.then(|| {
             let toward = -self.camera.basis().0;
@@ -534,7 +534,7 @@ impl App {
     /// Range les pièces (après avoir ajouté le modèle `add`, s'il y en a un).
     pub(super) fn arrange_plate(&mut self, ctx: &egui::Context, add: Option<std::path::PathBuf>) {
         let Some(m) = self.model.clone() else { return };
-        let up = m.shown_up(self.s.up);
+        let up = m.print_up(self.s.up);
         let (plate, gap) = self.plate_units(m.unit_mm);
         let copies = if self.plate.fill { plate::Copies::Fill } else { plate::Copies::Each(self.plate.copies.max(1)) };
         let label = if add.is_some() { "Ajout d'un modèle" } else { "Rangement sur le plateau" };
@@ -544,7 +544,7 @@ impl App {
             if let Some(path) = &add {
                 anyhow::ensure!(!crate::lithophane::is_image(path), "C'est une image : l'ouvrir pour en faire une lithophanie");
                 let other = crate::import::load(path)?;
-                let mesh = other.mesh.transformed(other.shown_up(None), up, other.unit_mm / m.unit_mm.max(1e-9));
+                let mesh = other.mesh.transformed(other.print_up(None), up, other.unit_mm / m.unit_mm.max(1e-9));
                 source = std::borrow::Cow::Owned(plate::combine(&m.mesh, &mesh));
                 added = Some(other.name);
             }
@@ -580,7 +580,7 @@ impl App {
             return;
         }
         let Some(m) = &self.model else { return };
-        let up = m.shown_up(self.s.up);
+        let up = m.print_up(self.s.up);
         let (plate, _) = self.plate_units(m.unit_mm);
         let (x, y, z) = match up {
             crate::mesh::UpAxis::Y => (Vec3::X, Vec3::Z, Vec3::Y),

@@ -20,7 +20,7 @@ pub struct Camera {
     pub radius: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
     Front,
     Back,

@@ -134,7 +134,18 @@ pub struct Model {
     pub stats: Stats,
     pub load_ms: f64,
     /// Plaque à montrer debout (lithophanie), même si elle s'exporte à plat.
-    pub standing: bool,
+    pub standing: Option<Standing>,
+}
+
+/// Lithophanie : de quel côté du fichier est le relief.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Standing {
+    /// Axe de l'épaisseur : 0, 1 ou 2 pour X, Y ou Z.
+    pub axis: usize,
+    /// Le relief regarde les valeurs croissantes de cet axe.
+    pub positive: bool,
+    /// Reconnue dans un fichier : l'impression garde l'axe vertical du fichier.
+    pub from_file: bool,
 }
 
 impl Model {
@@ -154,9 +165,50 @@ impl Model {
         }
     }
 
+    /// Marque une lithophanie rouverte depuis un fichier, pour la montrer comme à sa création.
+    pub fn recognized(mut self) -> Model {
+        if self.standing.is_none() && self.format != "Lithophanie" {
+            self.standing = crate::lithophane::recognize(&self.mesh);
+        }
+        self
+    }
+
     /// Axe vertical à l'écran, sauf si l'utilisateur en impose un.
     pub fn shown_up(&self, forced: Option<UpAxis>) -> UpAxis {
-        forced.unwrap_or(if self.standing { UpAxis::Y } else { self.up })
+        forced.unwrap_or(match (self.standing, self.up) {
+            (Some(s), UpAxis::Z) if s.axis == 2 => UpAxis::Y,
+            (Some(s), UpAxis::Y) if s.axis == 1 => UpAxis::Z,
+            _ => self.up,
+        })
+    }
+
+    /// Axe vertical pour l'impression. Un fichier rouvert garde le sien : c'est dans cette pose
+    /// qu'il sera exporté et envoyé au trancheur.
+    pub fn print_up(&self, forced: Option<UpAxis>) -> UpAxis {
+        match self.standing {
+            Some(s) if s.from_file => forced.unwrap_or(self.up),
+            _ => self.shown_up(forced),
+        }
+    }
+
+    /// Vue qui montre le relief d'une plaque debout.
+    pub fn relief_view(&self, forced: Option<UpAxis>) -> Option<crate::camera::View> {
+        use crate::camera::View;
+        let s = self.standing?;
+        // Vers l'écran, l'axe vertical du fichier devient Y
+        let (axis, positive) = match (self.shown_up(forced), s.axis) {
+            (UpAxis::Z, 1) => (2, !s.positive),
+            (UpAxis::Z, 2) => (1, s.positive),
+            (_, axis) => (axis, s.positive),
+        };
+        Some(match (axis, positive) {
+            (0, true) => View::Right,
+            (0, false) => View::Left,
+            (1, true) => View::Top,
+            (1, false) => View::Bottom,
+            (_, true) => View::Front,
+            (_, false) => View::Back,
+        })
     }
 
     /// Statistiques converties en millimètres.

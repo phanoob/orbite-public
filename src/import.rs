@@ -90,7 +90,7 @@ pub fn load(path: &Path) -> Result<Model> {
         unit_mm: 1.0,
         stats,
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        standing: false,
+        standing: None,
     })
 }
 

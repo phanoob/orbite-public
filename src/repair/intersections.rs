@@ -296,7 +296,7 @@ pub(super) fn crossings_of_moved(mesh: &Mesh, welded: &[u32], before: &Bvh, move
 }
 
 /// Les faces de `tree` dont la boîte touche celle de `lo` à `hi`.
-fn each_overlap(tree: &Bvh, lo: Vec3, hi: Vec3, mut visit: impl FnMut(usize)) {
+pub(super) fn each_overlap(tree: &Bvh, lo: Vec3, hi: Vec3, mut visit: impl FnMut(usize)) {
     if tree.nodes.is_empty() {
         return;
     }

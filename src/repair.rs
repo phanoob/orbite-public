@@ -27,6 +27,8 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 const NONE: u32 = u32::MAX;
 /// Un morceau est « minuscule » sous cette fraction de la surface du plus grand.
 const SMALL_SHELL: f64 = 2e-4;
+/// Sous ce nombre de faces, un morceau minuscule planté dans le modèle est un éclat, pas un détail.
+const DETAIL_FACES: usize = 64;
 /// Une face est dégénérée si sa hauteur est sous cette fraction de son plus grand côté.
 const FLAT: f64 = 1e-6;
 /// Une face plate dont le petit côté est sous cette fraction de la diagonale du modèle : une aiguille.
@@ -670,15 +672,14 @@ fn crossings_split(p: DVec3, tris: &[[DVec3; 3]]) -> usize {
 
 // ---------------------------------------------------------------- contrôle
 
-/// Morceaux minuscules : leur nombre et, pour chaque morceau, s'il l'est.
-fn small_shells(tris: &[Tri], pos: &[DVec3], g: &Graph) -> (usize, Vec<bool>) {
+/// Pour chaque morceau, s’il est minuscule.
+fn small_shells(tris: &[Tri], pos: &[DVec3], g: &Graph) -> Vec<bool> {
     let mut area = vec![0f64; g.shells];
     for (i, t) in tris.iter().enumerate() {
         area[g.shell[i] as usize] += t.area2(pos);
     }
     let biggest = area.iter().cloned().fold(0.0, f64::max);
-    let small: Vec<bool> = area.iter().map(|&a| a < biggest * SMALL_SHELL).collect();
-    (small.iter().filter(|s| **s).count(), small)
+    area.iter().map(|&a| a < biggest * SMALL_SHELL).collect()
 }
 
 struct SmallPieces {
@@ -688,9 +689,10 @@ struct SmallPieces {
 }
 
 /// Un microvolume fermé peut être accroché au modèle par une arête : le simple
-/// comptage des composantes connexes le confond alors avec la grande surface.
+/// comptage des composantes connexes le confond alors avec la grande surface. Un petit volume
+/// détaillé et planté dans le modèle (une dent dans sa gencive) n'est pas un débris : il reste.
 fn small_pieces(tris: &[Tri], pos: &[DVec3], g: &Graph, patches: &Patches) -> SmallPieces {
-    let (shells, small) = small_shells(tris, pos, g);
+    let mut small = small_shells(tris, pos, g);
     let Patches { patch, count, closed, .. } = patches;
     let count = *count;
     let mut area = vec![0.0f64; count];
@@ -705,13 +707,64 @@ fn small_pieces(tris: &[Tri], pos: &[DVec3], g: &Graph, patches: &Patches) -> Sm
         for &t in group { attached[patch[t as usize] as usize] = true; }
     }
     let largest = area.iter().copied().fold(0.0f64, f64::max);
-    let tiny: Vec<bool> = (0..count).map(|k| {
+    let mut tiny: Vec<bool> = (0..count).map(|k| {
         attached[k] && closed[k] && !independent_small[k] && area[k] < largest * SMALL_SHELL
     }).collect();
+    keep_planted(tris, pos, g, patches, &mut small, &mut tiny);
     SmallPieces {
-        shells,
+        shells: small.iter().filter(|&&x| x).count(),
         attached: tiny.iter().filter(|&&x| x).count(),
         faces: (0..tris.len()).map(|i| small[g.shell[i] as usize] || tiny[patch[i] as usize]).collect(),
+    }
+}
+
+/// Retire de `small` (morceaux) et de `tiny` (nappes attachées) les volumes fermés et détaillés qui
+/// croisent le reste du modèle.
+fn keep_planted(tris: &[Tri], pos: &[DVec3], g: &Graph, patches: &Patches, small: &mut [bool], tiny: &mut [bool]) {
+    // Un numéro par candidat : les morceaux d'abord, puis les nappes attachées.
+    let group = |i: usize| {
+        let (shell, patch) = (g.shell[i] as usize, patches.patch[i] as usize);
+        if small[shell] { Some(shell) } else { tiny[patch].then_some(small.len() + patch) }
+    };
+    if !small.contains(&true) && !tiny.contains(&true) {
+        return;
+    }
+    let mut faces = vec![0usize; small.len() + tiny.len()];
+    let mut open = vec![false; faces.len()];
+    for i in 0..tris.len() {
+        if let Some(k) = group(i) {
+            faces[k] += 1;
+            open[k] |= !patches.closed[patches.patch[i] as usize];
+        }
+    }
+    let mut planted = vec![false; faces.len()];
+    let detail: Vec<u32> = (0..tris.len() as u32)
+        .filter(|&i| group(i as usize).is_some_and(|k| faces[k] >= DETAIL_FACES && !open[k]))
+        .collect();
+    if detail.is_empty() {
+        return;
+    }
+    let corners = |i: usize| tris[i].v.map(|v| pos[v as usize]);
+    let points: Vec<[f32; 3]> = detail.iter().flat_map(|&i| corners(i as usize).map(|p| p.as_vec3().to_array())).collect();
+    let indices: Vec<u32> = (0..points.len() as u32).collect();
+    let tree = crate::bvh::Bvh::build(&points, &indices);
+    for i in (0..tris.len()).filter(|&i| group(i).is_none()) {
+        let a = corners(i);
+        // Les boîtes de l'arbre sont arrondies à 32 bits : une marge du même ordre.
+        let (lo, hi) = (a[0].min(a[1]).min(a[2]).as_vec3(), a[0].max(a[1]).max(a[2]).as_vec3());
+        let margin = lo.abs().max(hi.abs()) * f32::EPSILON;
+        intersections::each_overlap(&tree, lo - margin, hi + margin, |f| {
+            let j = detail[f] as usize;
+            let Some(k) = group(j) else { return };
+            if !planted[k] {
+                let shared = tris[i].v.iter().filter(|v| tris[j].v.contains(v)).count();
+                planted[k] = shared < 3 && intersections::intersection(a, corners(j), shared).is_some();
+            }
+        });
+    }
+    let shells = small.len();
+    for k in (0..planted.len()).filter(|&k| planted[k]) {
+        if k < shells { small[k] = false } else { tiny[k - shells] = false }
     }
 }
 
@@ -1050,6 +1103,57 @@ mod inspection_tests {
         assert_eq!(inspection.report.duplicate_vertices, 1);
         let point = inspection.markers.entries(Some(Kind::DuplicateVertex)).next().unwrap().1;
         assert_eq!(point.points(), &[glam::Vec3::ZERO]);
+    }
+
+    /// Ajoute une petite boule fermée de 168 faces.
+    fn add_ball(mesh: &mut Mesh, center: [f32; 3], radius: f32) {
+        let (rings, around) = (8u32, 12u32);
+        let base = mesh.positions.len() as u32;
+        mesh.positions.push([center[0], center[1], center[2] + radius]);
+        for r in 1..rings {
+            let a = std::f32::consts::PI * r as f32 / rings as f32;
+            for k in 0..around {
+                let b = std::f32::consts::TAU * (k as f32 + 0.3) / around as f32;
+                mesh.positions.push([center[0] + radius * a.sin() * b.cos(), center[1] + radius * a.sin() * b.sin(), center[2] + radius * a.cos()]);
+            }
+        }
+        let last = mesh.positions.len() as u32;
+        mesh.positions.push([center[0], center[1], center[2] - radius]);
+        let at = |r: u32, k: u32| base + 1 + (r - 1) * around + k % around;
+        for k in 0..around {
+            mesh.indices.extend([base, at(1, k), at(1, k + 1), last, at(rings - 1, k + 1), at(rings - 1, k)]);
+            for r in 1..rings - 1 {
+                mesh.indices.extend([at(r, k), at(r + 1, k), at(r + 1, k + 1), at(r, k), at(r + 1, k + 1), at(r, k + 1)]);
+            }
+        }
+        mesh.recompute_normals();
+    }
+
+    #[test]
+    fn a_small_detail_planted_in_the_model_is_kept_but_floating_debris_goes() {
+        let mut floating = tetrahedron();
+        add_ball(&mut floating, [2.0, 2.0, -1.0], 0.05);
+        assert_eq!(check(&floating).small_shells, 1);
+        assert_eq!(repair(&floating, true, true).1.small_shells, 1);
+
+        let mut planted = tetrahedron();
+        add_ball(&mut planted, [2.0, 2.0, 0.01], 0.05);
+        let before = check(&planted);
+        assert_eq!((before.shells, before.small_shells), (2, 0), "{before:?}");
+        let (kept, done) = repair(&planted, true, true);
+        assert_eq!(done.small_shells, 0);
+        assert_eq!(check(&kept).shells, 2);
+    }
+
+    #[test]
+    fn a_planted_crumb_without_detail_is_still_debris() {
+        let mut mesh = tetrahedron();
+        let base = mesh.positions.len() as u32;
+        let tiny = tetrahedron();
+        mesh.positions.extend(tiny.positions.iter().map(|p| [2.0 + p[0] * 0.001, 2.0 + p[1] * 0.001, p[2] * 0.001 - 0.002]));
+        mesh.indices.extend(tiny.indices.iter().map(|i| i + base));
+        mesh.recompute_normals();
+        assert_eq!(repair(&mesh, true, true).1.small_shells, 1);
     }
 
     #[test]

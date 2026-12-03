@@ -53,7 +53,7 @@ impl Harness {
             stats: mesh.stats(),
             mesh,
             load_ms: 0.,
-            standing: false,
+            standing: None,
         };
         assert!(app.show_model(&ctx, &frame, Arc::new(model)));
         app.fit();
@@ -595,7 +595,7 @@ fn cube_model(size: f32) -> Model {
         stats: mesh.stats(),
         mesh,
         load_ms: 0.,
-        standing: false,
+        standing: None,
     }
 }
 
@@ -1133,4 +1133,38 @@ fn the_plate_button_lays_out_copies_and_undo_brings_the_model_back() {
     assert!(laid.stats.max.x - laid.stats.min.x <= 153.36 + 1e-3);
     h.click("↶ Annuler");
     assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &source));
+}
+
+#[test]
+fn a_recognized_lithophane_opens_lit_from_behind_and_can_be_shown_plain() {
+    let mut h = Harness::new();
+    let img = image::DynamicImage::ImageLuma8(image::ImageBuffer::from_fn(400, 300, |x, y| {
+        image::Luma([((x as f32 * 0.05).sin() * (y as f32 * 0.04).cos() * 100.0 + 127.0) as u8])
+    }));
+    let params = lithophane::Params { image_w_mm: 60.0, image_h_mm: 40.0, step_mm: 0.2, ..Default::default() };
+    let mut model = cube_model(1.0);
+    model.up = UpAxis::Z;
+    let model = model.with_mesh(lithophane::build(&img, &params).unwrap(), false).recognized();
+    let (ctx, frame) = (h.ctx.clone(), eframe::Frame::_new_kittest());
+    h.app.on_loaded(&ctx, &frame, model);
+    h.settle();
+    assert!(h.app.s.backlit && h.app.s.realistic);
+    assert!(h.app.model.as_ref().unwrap().shown_up(None) == UpAxis::Y);
+    h.click("Afficher normalement");
+    assert!(!h.app.s.backlit && !h.app.s.realistic);
+    assert!(h.app.model.as_ref().unwrap().standing.is_none());
+    assert!(h.app.model.as_ref().unwrap().shown_up(None) == UpAxis::Z);
+    assert!(h.app.toasts.is_empty());
+}
+
+#[test]
+fn a_lithophane_written_in_centimetres_is_made_opaque_enough_to_read() {
+    let img = image::DynamicImage::ImageLuma8(image::ImageBuffer::from_fn(400, 300, |x, y| {
+        image::Luma([((x as f32 * 0.05).sin() * (y as f32 * 0.04).cos() * 100.0 + 127.0) as u8])
+    }));
+    let params = lithophane::Params { image_w_mm: 60.0, image_h_mm: 40.0, step_mm: 0.2, ..Default::default() };
+    let mesh = lithophane::build(&img, &params).unwrap();
+    let opened = |mesh: crate::mesh::Mesh| cube_model(1.0).with_mesh(mesh, false).recognized();
+    assert_eq!(litho_density(&opened(mesh.clone())), LITHO_DENSITY);
+    assert_eq!(litho_density(&opened(mesh.scaled([0.1, 0.1, 0.1]))), LITHO_DENSITY * 10.0);
 }

@@ -359,6 +359,9 @@ pub fn render_file(model: &Model, job: &RenderJob) -> Result<image::RgbaImage> {
     let mut s = Settings { backdrop: Backdrop::Studio, ..Default::default() };
     if let Some(p) = job.preset {
         p.apply(&mut s);
+        if p == Preset::Lithophane {
+            s.density = litho_density(model);
+        }
     }
     s.backlit |= job.backlit;
     let scene = scene_of(model, model.shown_up(s.up));
@@ -465,6 +468,13 @@ pub enum Preset {
 /// de lumière qu'une de 7 mm, comme une impression blanche en contre-jour.
 const LITHO_DENSITY: f32 = 0.35;
 
+/// Un fichier écrit en centimètres se lit dix fois trop mince, et la lumière traverserait tout :
+/// une lithophanie reconnue sous 1,5 mm est rendue dix fois plus opaque.
+fn litho_density(model: &Model) -> f32 {
+    let thin = model.standing.is_some_and(|s| s.from_file && (model.stats.max - model.stats.min)[s.axis] * model.unit_mm < 1.5);
+    if thin { LITHO_DENSITY * 10.0 } else { LITHO_DENSITY }
+}
+
 /// Couleur, brillance, métal, translucidité, réfraction, opacité par mm, diffusion, bois, contre-jour.
 type Matter = ([u8; 3], f32, f32, f32, f32, f32, f32, bool, bool);
 
@@ -556,6 +566,8 @@ struct Toast {
     error: bool,
     until: f64,
     reveal: Option<PathBuf>,
+    /// Propose de montrer la lithophanie reconnue comme un modèle ordinaire.
+    plain: bool,
 }
 
 /// Données géométriques de la scène dans le repère monde (Y vers le haut).
@@ -710,6 +722,7 @@ impl App {
             error,
             until,
             reveal,
+            plain: false,
         });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
@@ -760,7 +773,7 @@ impl App {
         let ctx2 = ctx.clone();
         let p = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(import::load(&p));
+            let _ = tx.send(import::load(&p).map(Model::recognized));
             ctx2.request_repaint();
         });
         let name = path
@@ -805,10 +818,13 @@ impl App {
     fn on_loaded(&mut self, ctx: &egui::Context, frame: &eframe::Frame, model: Model) {
         let first = self.model.is_none();
         let standing = model.standing;
-        if standing {
+        let view = model.relief_view(None);
+        let density = litho_density(&model);
+        if standing.is_some() {
             // On garde les réglages déjà retouchés quand on la régénère
             if !self.s.backlit {
                 Preset::Lithophane.apply(&mut self.s);
+                self.s.density = density;
             }
             self.s.realistic = true;
             self.s.up = None;
@@ -826,13 +842,33 @@ impl App {
         self.history.clear();
         // Arêtes vives à garder pour les pièces techniques (sans normales lisses), pas les sculptures
         self.s.keep_sharp = !self.model.as_ref().is_some_and(|m| m.smooth);
-        self.camera.set_view(if standing { View::Front } else { View::Iso });
+        self.camera.set_view(view.unwrap_or(View::Iso));
         self.fit();
+        if standing.is_some_and(|s| s.from_file) {
+            self.toast(ctx, "Lithophanie reconnue : montrée debout, éclairée par l'arrière", false, None);
+            if let Some(t) = self.toasts.last_mut() {
+                t.plain = true;
+                t.until += 5.0;
+            }
+        }
         if first {
             // Petite entrée en douceur
             self.camera.cur = self.camera.goal;
             self.camera.cur.distance *= 1.7;
             self.camera.cur.yaw -= 0.6;
+        }
+    }
+
+    /// Montre une lithophanie reconnue comme un modèle ordinaire, posée comme dans son fichier.
+    fn show_plain(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(old) = self.model.clone() else { return };
+        let mut model = old.with_mesh(old.mesh.clone(), old.smooth);
+        model.standing = None;
+        Preset::Plastic.apply(&mut self.s);
+        self.s.realistic = false;
+        if self.show_model(ctx, frame, Arc::new(model)) {
+            self.camera.set_view(View::Iso);
+            self.fit();
         }
     }
 
@@ -2281,7 +2317,7 @@ impl App {
         ui.add(egui::Slider::new(&mut self.s.transmission, 0.0..=1.0).show_value(false));
         ui.add_enabled_ui(self.s.transmission > 0.0, |ui| {
             ui.label(RichText::new("Opacité (par mm)").color(theme::WEAK));
-            ui.add(egui::Slider::new(&mut self.s.density, 0.0..=3.0).logarithmic(true).smallest_positive(0.001));
+            ui.add(egui::Slider::new(&mut self.s.density, 0.0..=4.0).logarithmic(true).smallest_positive(0.001));
             ui.label(RichText::new("Diffusion").color(theme::WEAK))
                 .on_hover_text("0 : limpide comme le verre ; 1 : laiteuse, la lumière s'étale en traversant, comme dans une lithophanie");
             ui.add(egui::Slider::new(&mut self.s.scatter, 0.0..=1.0).show_value(false));
@@ -2598,7 +2634,7 @@ impl App {
             if self.s.tab == Tab::Retouch { self.paint_text_preview(ui.painter(), rect, mvp, text_hover); }
             self.paint_cut(ui.painter(), rect, mvp);
             self.paint_plate(ui.painter(), rect, mvp);
-            self.overlays(ui, rect);
+            self.overlays(ui, frame, rect);
         });
     }
 
@@ -2664,7 +2700,7 @@ impl App {
         );
     }
 
-    fn overlays(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+    fn overlays(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, rect: egui::Rect) {
         let ctx = ui.ctx().clone();
         let now = Self::now(&ctx);
 
@@ -2878,6 +2914,7 @@ impl App {
         let mut y = rect.bottom() - 16.0;
         let mut reveal = None;
         let mut close = None;
+        let mut plain = false;
         for (i, t) in self.toasts.iter().enumerate().rev() {
             let r = egui::Area::new(egui::Id::unique(("toast", i)))
                 .pivot(Align2::CENTER_BOTTOM)
@@ -2906,6 +2943,10 @@ impl App {
                                 {
                                     reveal = t.reveal.clone();
                                 }
+                                if t.plain && theme::button(ui, "Afficher normalement", false).clicked() {
+                                    plain = true;
+                                    close = Some(i);
+                                }
                                 if ui
                                     .add(
                                         egui::Button::new(RichText::new("✕").color(theme::WEAK))
@@ -2922,6 +2963,9 @@ impl App {
         }
         if let Some(i) = close {
             self.toasts.remove(i);
+        }
+        if plain {
+            self.show_plain(&ctx, frame);
         }
         if let Some(p) = reveal {
             reveal_in_explorer(&p);

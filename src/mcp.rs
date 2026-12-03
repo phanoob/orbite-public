@@ -358,6 +358,7 @@ impl State {
             "has_colors": model.mesh.colors.is_some(),
             "textures": model.mesh.textures.len(),
             "vertical_axis": match model.up { UpAxis::Y => "Y", UpAxis::Z => "Z" },
+            "lithophane": model.standing.is_some(),
             "edited": self.edited,
             "undo_steps": self.history.len(),
         }))
@@ -437,7 +438,7 @@ impl State {
         let model = self.current()?;
         let clean: Option<[f32; 3]> = opt(args, "clean_side")?;
         let clean = clean.map(Vec3::from).filter(|v| v.length() > 1e-6).map(Vec3::normalize);
-        let up = model.shown_up(None);
+        let up = model.print_up(None);
         let found = crate::orient::suggest(&model.mesh, up, clean, 0.1 / model.unit_mm.max(1e-9));
         let mut out = serde_json::Map::new();
         out.insert("current".into(), self.pose_json(&model, &found.current));
@@ -452,7 +453,7 @@ impl State {
         let down: [f32; 3] = req(args, "down")?;
         let down = Vec3::from(down);
         ensure!(down.is_finite() && down.length() > 1e-6, "La direction « down » ne doit pas être nulle");
-        let up = model.shown_up(None);
+        let up = model.print_up(None);
         let pose = crate::orient::pose(&model.mesh, up, down.normalize(), 0.1 / model.unit_mm.max(1e-9));
         let mesh = crate::orient::apply(&model.mesh, &pose, up);
         let summary = self.pose_json(&model, &pose);
@@ -469,13 +470,13 @@ impl State {
         let fill: bool = opt(args, "fill")?.unwrap_or(false);
         let gap_mm: f32 = opt(args, "gap_mm")?.unwrap_or(5.0);
         ensure!(gap_mm >= 0.0 && gap_mm.is_finite(), "L'écart doit être positif");
-        let up = model.shown_up(None);
+        let up = model.print_up(None);
         let u = model.unit_mm.max(1e-9);
         let mut source = std::borrow::Cow::Borrowed(&model.mesh);
         if let Some(path) = opt::<PathBuf>(args, "add_path")? {
             ensure!(!lithophane::is_image(&path), "C'est une image : utiliser create_lithophane");
             let other = import::load(&path)?;
-            let mesh = other.mesh.transformed(other.shown_up(None), up, other.unit_mm / u);
+            let mesh = other.mesh.transformed(other.print_up(None), up, other.unit_mm / u);
             source = std::borrow::Cow::Owned(crate::plate::combine(&model.mesh, &mesh));
         }
         let b = print_settings(args)?.build_mm;
@@ -499,7 +500,7 @@ impl State {
             "open_model" => {
                 let path: PathBuf = req(args, "path")?;
                 ensure!(!lithophane::is_image(&path), "C'est une image : utiliser create_lithophane");
-                self.open(import::load(&path)?);
+                self.open(import::load(&path)?.recognized());
                 self.info()?.into()
             }
             "model_info" => self.info()?.into(),
@@ -895,12 +896,11 @@ impl State {
         }
         let preset = match opt::<String>(args, "material")? {
             Some(name) => Some(app::Preset::from_name(&name).ok_or_else(|| anyhow!("Matière inconnue : {name}"))?),
-            None => model.standing.then_some(app::Preset::Lithophane),
+            None => model.standing.map(|_| app::Preset::Lithophane),
         };
         let view = match opt::<String>(args, "view")? {
             Some(name) => View::from_name(&name).ok_or_else(|| anyhow!("Vue inconnue : {name}"))?,
-            None if model.standing => View::Front,
-            None => View::Iso,
+            None => model.relief_view(None).unwrap_or(View::Iso),
         };
         let yaw: Option<f32> = opt(args, "yaw_deg")?;
         let pitch: Option<f32> = opt(args, "pitch_deg")?;

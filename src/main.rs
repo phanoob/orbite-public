@@ -173,9 +173,12 @@ fn render(args: &[std::ffi::OsString], model: &mesh::Model) -> i32 {
                 return 1;
             }
         },
-        None => model.standing.then_some(app::Preset::Lithophane),
+        None => model.standing.map(|_| app::Preset::Lithophane),
     };
-    let view = camera::View::from_name(opt("--vue").unwrap_or(if model.standing { "face" } else { "iso" })).unwrap_or(camera::View::Iso);
+    let view = match opt("--vue") {
+        Some(name) => camera::View::from_name(name).unwrap_or(camera::View::Iso),
+        None => model.relief_view(None).unwrap_or(camera::View::Iso),
+    };
     let size = opt("--taille")
         .and_then(|t| t.split_once('x'))
         .and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]))
@@ -275,6 +278,8 @@ fn cli(args: &[std::ffi::OsString]) -> i32 {
     } else {
         import::load(&input)
     };
+    // Une lithophanie rouverte se montre comme à sa création
+    let loaded = loaded.map(|m| if matches!(&*mode, "--render" | "--info") { m.recognized() } else { m });
     let mut model = match loaded {
         Ok(m) => m,
         Err(e) => {
@@ -302,6 +307,9 @@ fn cli(args: &[std::ffi::OsString]) -> i32 {
         model.load_ms
     );
     if mode == "--info" {
+        if model.standing.is_some_and(|s| s.from_file) {
+            println!("Lithophanie reconnue");
+        }
         return 0;
     }
     if mode == "--cut" {
