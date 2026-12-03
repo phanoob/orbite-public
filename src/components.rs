@@ -26,10 +26,12 @@ pub struct Hit {
 }
 
 /// État d'affichage uniquement : masquer ou isoler n'est pas une retouche.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct View {
     pub selected: Option<usize>,
     pub visible: Vec<bool>,
+    /// Morceau montré ailleurs qu'à sa place, en attendant d'être uni au reste.
+    pub moved: Option<(usize, Vec3)>,
 }
 
 impl View {
@@ -37,10 +39,15 @@ impl View {
         Self {
             selected: None,
             visible: vec![true; count],
+            moved: None,
         }
     }
     pub fn is_visible(&self, piece: usize) -> bool {
         self.visible.get(piece).copied().unwrap_or(true)
+    }
+    /// Déplacement en attente d'un morceau.
+    pub fn offset(&self, piece: usize) -> Vec3 {
+        self.moved.filter(|m| m.0 == piece).map_or(Vec3::ZERO, |m| m.1)
     }
     pub fn show_all(&mut self) {
         self.visible.fill(true);
@@ -174,7 +181,11 @@ impl Components {
                 };
                 let i = existing.unwrap_or_else(|| {
                     let i = mesh.positions.len() as u32;
-                    mesh.positions.push(source.positions[v as usize]);
+                    let p = source.positions[v as usize];
+                    mesh.positions.push(match view.moved {
+                        Some((piece, by)) if piece == label as usize => (Vec3::from(p) + by).to_array(),
+                        _ => p,
+                    });
                     mesh.normals.push(source.normals[v as usize]);
                     mesh.colors
                         .as_mut()
@@ -200,7 +211,28 @@ impl Components {
     /// Copie compacte avec attributs d'origine, matières réindexées et quads gardés.
     /// `keep = false` retire le morceau ; les coordonnées ne sont pas recentrées.
     pub fn extract(&self, source: &Mesh, piece: usize, keep: bool) -> Mesh {
-        let retain = |t: usize| (self.labels[t] as usize == piece) == keep;
+        self.retained(source, |label| (label == piece) == keep)
+    }
+
+    /// Copie compacte sans les morceaux choisis.
+    pub fn without(&self, source: &Mesh, drop: impl Fn(usize) -> bool) -> Mesh {
+        let dropped: Vec<bool> = (0..self.pieces.len()).map(drop).collect();
+        self.retained(source, |label| !dropped[label])
+    }
+
+    /// Quelques triangles du morceau, répartis sur toute sa surface, pour le montrer pendant qu'on le déplace.
+    pub fn sample(&self, source: &Mesh, piece: usize, count: usize) -> Vec<[Vec3; 3]> {
+        let Some(p) = self.pieces.get(piece) else { return Vec::new() };
+        let step = p.triangles.div_ceil(count.max(1)).max(1);
+        (self.labels.iter().zip(source.indices.as_chunks::<3>().0))
+            .filter(|(label, _)| **label as usize == piece)
+            .step_by(step)
+            .map(|(_, t)| t.map(|v| Vec3::from(source.positions[v as usize])))
+            .collect()
+    }
+
+    fn retained(&self, source: &Mesh, keep: impl Fn(usize) -> bool) -> Mesh {
+        let retain = |t: usize| keep(self.labels[t] as usize);
         let mut mesh = Mesh {
             colors: source.colors.as_ref().map(|_| Vec::new()),
             uvs: source.uvs.as_ref().map(|_| Vec::new()),

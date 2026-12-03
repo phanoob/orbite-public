@@ -110,6 +110,10 @@ Dans cette vue, cliquer sur un morceau dans la scène ou dans la **Liste des mor
 - **Isoler**, **Masquer/Afficher** et les cases de la liste : modifier temporairement la visibilité. **Tout afficher** rétablit l'ensemble ; au moins un morceau reste visible. F cadre les morceaux visibles quand certains sont masqués.
 - **Exporter ce morceau…** : enregistrer uniquement la sélection dans l'un des formats d'export, avec ses coordonnées, couleurs et textures d'origine, sans recentrage. Le nom proposé porte le suffixe `-morceau-N`. Le menu **Exporter** de la barre du haut conserve toujours le modèle entier, même si certains morceaux sont masqués.
 - **Supprimer** : retirer uniquement la sélection du modèle ; c'est une retouche annulable avec Ctrl+Z. Le dernier morceau ne peut pas être supprimé.
+- **Unir au reste du modèle** : rattacher un morceau séparé, sans le pont ni le socle d'un autre logiciel.
+  - **Rapprocher** l'amène au point le plus proche du reste et l'y enfonce un peu (0,3 mm au départ, réglable).
+  - **Déplacer** affiche des flèches X, Y, Z dans la vue, et les valeurs en mm ; Ctrl donne un pas de 1 mm. **Remettre en place**, ou Ctrl+Z, annule le déplacement.
+  - **Unir** soude le morceau là où il est, contrôle le résultat et le montre. Si les surfaces ne se touchent pas, ou si la soudure laisse le moindre défaut, Orbite le dit et ne change rien. Le modèle doit être réparé avant. Compter une à deux minutes sur un modèle de 4 millions de triangles ; le calcul peut être annulé. Seul le morceau bouge, sans rotation ni changement de taille.
 
 La sélection, les couleurs et la visibilité fonctionnent aussi en rendu réaliste et ne changent ni le modèle, ni ses exports 3D, ni l'historique. Les morceaux sont les composantes reliées par des arêtes du bilan ; une couture de texture ne les sépare pas, tandis qu'un contact par un seul sommet ne mélange pas leurs couleurs. Un microvolume encore accroché par une arête garde la couleur de son support. Ouvrir, retoucher ou annuler une retouche du modèle réinitialise cette vue.
 
@@ -198,6 +202,7 @@ Un seul modèle est ouvert à la fois. Rien n'est écrit sur le disque avant `ex
 | `hollow_model` | Évider pour la résine : paroi, trous de drainage automatiques ou aux points donnés, résine avant et après |
 | `cut_model` | Couper en deux avec tenons et trous, et enregistrer chaque moitié |
 | `list_pieces`, `delete_piece` | Lister et retirer les morceaux séparés |
+| `unite_piece` | Rapprocher un morceau séparé et le souder au reste du modèle |
 | `undo` | Annuler la dernière retouche (12 au plus) |
 | `export_model` | Enregistrer le modèle ou un morceau, format choisi par l'extension |
 | `render` | Rendu réaliste, renvoyé dans la réponse : vue, angles, cadrage sur un point, matière |

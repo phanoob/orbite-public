@@ -158,6 +158,12 @@ fn tools() -> Vec<Value> {
         tool("list_pieces", "Liste les morceaux séparés du modèle, numérotés comme dans la fenêtre.", json!({}), &[], true),
         tool("delete_piece", "Supprime un morceau du modèle. Le dernier morceau ne peut pas être supprimé.",
             json!({ "piece": { "type": "integer", "description": "Numéro donné par list_pieces" } }), &["piece"], false),
+        tool("unite_piece", "Rattache un morceau séparé au reste du modèle : le déplace vers le point le plus proche du reste, l'y enfonce un peu, puis soude les deux. Seul ce morceau bouge. Le résultat est contrôlé ; en cas d'échec, le modèle ne change pas. Le modèle doit être réparé d'abord.",
+            json!({
+                "piece": { "type": "integer", "description": "Numéro donné par list_pieces" },
+                "depth_mm": { "type": "number", "description": "Enfoncement dans le reste (défaut : 0,3)" },
+                "offset_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Déplacement choisi [x, y, z], à la place du rapprochement automatique" },
+            }), &["piece"], false),
         tool("undo", "Annule la dernière retouche (12 au plus sont gardées).", json!({}), &[], false),
         tool("export_model", "Enregistre le modèle : .stl, .3mf, .obj, .glb, .fbx, .usdz, .ply, .off (format choisi par l'extension). Refuse d'écraser un fichier sans overwrite.",
             json!({
@@ -544,6 +550,7 @@ impl State {
                 self.edit(model.with_mesh(mesh, model.smooth));
                 self.info()?.into()
             }
+            "unite_piece" => self.unite(args, progress)?,
             "undo" => {
                 let (previous, edited) = self.history.pop().ok_or_else(|| anyhow!("Aucune retouche à annuler"))?;
                 self.model = Some(previous);
@@ -870,6 +877,34 @@ impl State {
         let count = self.inspect(false, progress)?.components.pieces.len();
         ensure!((1..=count).contains(&piece), "Morceau {piece} inconnu : le modèle en a {count}");
         Ok(piece - 1)
+    }
+
+    fn unite(&mut self, args: &Value, progress: &Progress) -> Result<Answer> {
+        let index = self.piece(args, progress)?;
+        let model = self.current()?;
+        let components = &self.inspect(false, progress)?.components;
+        let start = std::time::Instant::now();
+        let mut gap = None;
+        let offset = match opt::<[f32; 3]>(args, "offset_mm")? {
+            Some(by) => Vec3::from(by) / model.unit_mm,
+            None => {
+                let depth: f32 = opt(args, "depth_mm")?.unwrap_or(crate::unite::DEPTH_MM);
+                ensure!(depth > 0.0, "La profondeur doit être positive");
+                let found = crate::unite::approach(&model.mesh, components, index, Vec3::ZERO, depth / model.unit_mm)?;
+                gap = Some(round(f64::from(found.gap * model.unit_mm)));
+                found.offset
+            }
+        };
+        let united = crate::unite::unite(&model.mesh, components, index, offset, model.smooth, Analysis::Complete(progress))?;
+        ensure!(!progress.cancelled(), "Calcul annulé ; le modèle est conservé");
+        let result = json!({
+            "gap_mm": gap,
+            "moved_mm": mm(offset * model.unit_mm),
+            "pieces": united.pieces,
+            "seconds": round(start.elapsed().as_secs_f64()),
+        });
+        self.edit(model.with_mesh(united.mesh, model.smooth));
+        Ok(result.into())
     }
 
     fn export(&mut self, args: &Value, progress: &Progress) -> Result<Value> {
@@ -1284,6 +1319,27 @@ endsolid t
         let reread = import::load(&out).unwrap().stats_mm();
         assert!((reread.max.x - reread.min.x - 20.0).abs() < 1e-3);
         assert!(state.call("delete_piece", &json!({ "piece": 1 }), &progress).unwrap_err().to_string().contains("dernier"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_separate_piece_is_united_and_the_union_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("orbite-mcp-unir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deux.stl");
+        export::save(&crate::unite::tests::separated(), UpAxis::Z, 1.0, export::Format::StlBinary, &path).unwrap();
+        let progress = Progress::default();
+        let mut state = State::default();
+        state.call("open_model", &json!({ "path": path }), &progress).unwrap();
+        assert!(state.call("unite_piece", &json!({ "piece": 2, "offset_mm": [0.0, 0.0, 1.0] }), &progress).is_err());
+        assert_eq!(state.call("list_pieces", &json!({}), &progress).unwrap().data["total"], 2);
+        let united = state.call("unite_piece", &json!({ "piece": 2 }), &progress).unwrap().data;
+        assert_eq!(united["pieces"], 1, "{united}");
+        assert_eq!(united["gap_mm"], 0.5);
+        assert_eq!(united["moved_mm"], json!([0.0, 0.0, -0.8]));
+        assert_eq!(state.call("check_model", &json!({}), &progress).unwrap().data["printable"], true);
+        state.call("undo", &json!({}), &progress).unwrap();
+        assert_eq!(state.call("list_pieces", &json!({}), &progress).unwrap().data["total"], 2);
         std::fs::remove_dir_all(dir).ok();
     }
 

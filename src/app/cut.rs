@@ -71,6 +71,96 @@ pub(super) struct Gizmo {
     pub(super) rings: [Vec<(egui::Pos2, egui::Vec2)>; 2],
 }
 
+/// Projection d'un point du modèle à l'écran.
+#[derive(Clone, Copy)]
+pub(super) struct OnScreen {
+    pub(super) rect: egui::Rect,
+    pub(super) mvp: Mat4,
+    /// Diagonale du modèle.
+    pub(super) diag: f64,
+}
+
+impl OnScreen {
+    fn point(&self, q: DVec3) -> Option<egui::Pos2> {
+        let v = self.mvp * q.as_vec3().extend(1.0);
+        (v.w > 1e-6).then(|| crate::diagnostics::screen(v, self.rect))
+    }
+
+    /// Pixels parcourus pour un petit pas `d` à partir de `q`, ramenés à un pas unité.
+    fn rate(&self, q: DVec3, d: DVec3) -> Option<egui::Vec2> {
+        let h = self.diag * 1e-4 / d.length().max(1e-12);
+        Some((self.point(q + d * h)? - self.point(q)?) / h as f32)
+    }
+}
+
+/// Flèches X, Y, Z d'un gizmo.
+pub(super) struct Arrows {
+    pub(super) center: egui::Pos2,
+    /// Bout à l'écran et pixels pour 1 mm ; absente quand l'axe pointe vers l'œil.
+    pub(super) arrows: [Option<(egui::Pos2, egui::Vec2)>; 3],
+    /// Longueur du modèle vue sur 100 pixels au centre.
+    per_100px: f64,
+}
+
+impl Arrows {
+    /// Taille fixe à l'écran, quel que soit le zoom.
+    pub(super) fn at(on_screen: OnScreen, c: DVec3, unit_mm: f32) -> Option<Self> {
+        let OnScreen { rect, mvp, .. } = on_screen;
+        let center = on_screen.point(c)?;
+        let clip = mvp * c.as_vec3().extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        let side = mvp.inverse().project_point3(ndc + Vec3::new(200.0 / rect.width().max(1.0), 0.0, 0.0));
+        let per_100px = f64::from((side - c.as_vec3()).length());
+        if !per_100px.is_finite() || per_100px <= 0.0 {
+            return None;
+        }
+        let len = per_100px * 1.25;
+        let mm = 1.0 / f64::from(unit_mm);
+        let arrows = [DVec3::X, DVec3::Y, DVec3::Z].map(|e| {
+            let tip = on_screen.point(c + e * len)?;
+            ((tip - center).length() > 16.0).then_some(())?;
+            Some((tip, on_screen.rate(c, e * mm)?))
+        });
+        Some(Self { center, arrows, per_100px })
+    }
+
+    /// Flèche sous le pointeur, avec ses pixels pour 1 mm.
+    pub(super) fn pick(&self, pos: egui::Pos2) -> Option<(usize, egui::Vec2)> {
+        (0..3)
+            .filter_map(|j| self.arrows[j].map(|(tip, rate)| (segment_distance(pos, self.center, tip), j, rate)))
+            .filter(|a| a.0 < 9.0 && a.2.length() > 0.05)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|a| (a.1, a.2))
+    }
+
+    pub(super) fn paint(&self, p: &egui::Painter, active: Option<usize>) {
+        paint_arrows(p, self.center, &self.arrows, active);
+    }
+}
+
+/// Flèches X, Y, Z et leur centre ; celle survolée ou tenue en clair.
+fn paint_arrows(p: &egui::Painter, center: egui::Pos2, arrows: &[Option<(egui::Pos2, egui::Vec2)>; 3], active: Option<usize>) {
+    for (j, arrow) in arrows.iter().enumerate() {
+        let Some((tip, _)) = *arrow else { continue };
+        let on = active == Some(j);
+        let color = if on { axis_color(j).lerp_to_gamma(Color32::WHITE, 0.45) } else { axis_color(j) };
+        let d = (tip - center).normalized();
+        let base = tip - d * 15.0;
+        p.line_segment([center, base], Stroke::new(if on { 4.5 } else { 3.0 }, color));
+        let side = d.rot90() * 6.5;
+        p.add(egui::Shape::convex_polygon(vec![tip, base + side, base - side], color, Stroke::NONE));
+    }
+    p.circle_filled(center, 4.5, CENTER);
+}
+
+/// Valeur en cours, à côté du pointeur.
+pub(super) fn paint_value(p: &egui::Painter, pos: egui::Pos2, text: String) {
+    let galley = p.layout_no_wrap(text, egui::FontId::proportional(14.0), theme::TEXT);
+    let r = egui::Rect::from_min_size(pos + egui::vec2(18.0, -22.0 - galley.size().y), galley.size()).expand(5.0);
+    p.rect_filled(r, 5.0, Color32::from_black_alpha(200));
+    p.galley(r.min + egui::vec2(5.0, 5.0), galley, theme::TEXT);
+}
+
 impl Gizmo {
     /// Poignée sous le pointeur, avec son déplacement à l'écran par unité.
     pub(super) fn pick(&self, pos: egui::Pos2) -> Option<(Handle, egui::Vec2)> {
@@ -551,32 +641,8 @@ impl App {
         let plane = plane_of(m, p);
         let c = plane.origin;
         let diag = f64::from((m.stats.max - m.stats.min).length()).max(1e-9);
-        let s = |q: DVec3| {
-            let v = mvp * q.as_vec3().extend(1.0);
-            (v.w > 1e-6).then(|| crate::diagnostics::screen(v, rect))
-        };
-        // Pixels parcourus pour un petit pas `d` à partir de `q`, ramenés à un pas unité
-        let rate = |q: DVec3, d: DVec3| {
-            let h = diag * 1e-4 / d.length().max(1e-12);
-            Some((s(q + d * h)? - s(q)?) / h as f32)
-        };
-        let center = s(c)?;
-        // Taille fixe à l'écran, quel que soit le zoom : longueur du monde vue sur 100 pixels au centre
-        let clip = mvp * c.as_vec3().extend(1.0);
-        let ndc = clip.truncate() / clip.w;
-        let side = mvp.inverse().project_point3(ndc + Vec3::new(200.0 / rect.width().max(1.0), 0.0, 0.0));
-        let per_100px = f64::from((side - c.as_vec3()).length());
-        if !per_100px.is_finite() || per_100px <= 0.0 {
-            return None;
-        }
-        let axes = [DVec3::X, DVec3::Y, DVec3::Z];
-        let len = per_100px * 1.25;
-        let mm = 1.0 / f64::from(m.unit_mm);
-        let arrows = axes.map(|e| {
-            let tip = s(c + e * len)?;
-            ((tip - center).length() > 16.0).then_some(())?;
-            Some((tip, rate(c, e * mm)?))
-        });
+        let on_screen = OnScreen { rect, mvp, diag };
+        let Arrows { center, arrows, per_100px } = Arrows::at(on_screen, c, m.unit_mm)?;
         let r = per_100px * 0.85;
         let rings = ring_axes(p).map(|a| {
             let (e, f) = Plane { origin: c, normal: a }.frame();
@@ -585,7 +651,7 @@ impl App {
                     let t = std::f64::consts::TAU * f64::from(i) / 72.0;
                     let q = c + (e * t.cos() + f * t.sin()) * r;
                     // Une rotation d'un radian autour de `a` déplace `q` de `a × (q − c)`
-                    Some((s(q)?, rate(q, a.cross(q - c))?))
+                    Some((on_screen.point(q)?, on_screen.rate(q, a.cross(q - c))?))
                 })
                 .collect()
         });
@@ -742,17 +808,10 @@ impl App {
             let stroke = if on { Stroke::new(3.5, color.lerp_to_gamma(Color32::WHITE, 0.45)) } else { Stroke::new(2.0, color) };
             p.add(egui::Shape::line(ring.iter().map(|q| q.0).collect(), stroke));
         }
-        for (j, arrow) in g.arrows.iter().enumerate() {
-            let Some((tip, _)) = *arrow else { continue };
-            let on = active == Some(Handle::Move(j));
-            let color = if on { axis_color(j).lerp_to_gamma(Color32::WHITE, 0.45) } else { axis_color(j) };
-            let d = (tip - g.center).normalized();
-            let base = tip - d * 15.0;
-            p.line_segment([g.center, base], Stroke::new(if on { 4.5 } else { 3.0 }, color));
-            let side = d.rot90() * 6.5;
-            p.add(egui::Shape::convex_polygon(vec![tip, base + side, base - side], color, Stroke::NONE));
-        }
-        p.circle_filled(g.center, 4.5, CENTER);
+        paint_arrows(&p, g.center, &g.arrows, match active {
+            Some(Handle::Move(j)) => Some(j),
+            _ => None,
+        });
 
         // Valeur en cours pendant le glissement
         if let Some(d) = self.cut.drag
@@ -763,10 +822,7 @@ impl App {
                 Handle::Move(j) => format!("{} = {} mm", Axis::ALL[j].label(), super::num((plane.origin[j] * f64::from(m.unit_mm)) as f32)),
                 Handle::Tilt(i) => format!("Plan {}, autour de {} : {}°", c.axis.label(), Axis::ALL[(k + 1 + i) % 3].label(), super::num(c.tilt_deg[i])),
             };
-            let galley = p.layout_no_wrap(text, egui::FontId::proportional(14.0), theme::TEXT);
-            let r = egui::Rect::from_min_size(pos + egui::vec2(18.0, -22.0 - galley.size().y), galley.size()).expand(5.0);
-            p.rect_filled(r, 5.0, Color32::from_black_alpha(200));
-            p.galley(r.min + egui::vec2(5.0, 5.0), galley, theme::TEXT);
+            paint_value(&p, pos, text);
         }
     }
 }

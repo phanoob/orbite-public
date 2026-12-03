@@ -51,14 +51,43 @@ pub fn subtract(source: &Mesh, cutter: &Mesh) -> Result<Fixed> {
     before.flipped = 0;
     // Seuls les croisements autour du gabarit sont à découper : un modèle sain peut avoir ailleurs
     // des faces qui se frôlent (fréquent sur un modèle d'IA), et les recouper l'abîmerait.
-    let (lo, hi) = cutter.positions.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), p| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arrange(&joined, before, analysis, 1, None, false, false, Some(region(cutter)))))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("La découpe a rencontré une configuration numérique ambiguë")))
+}
+
+/// Soude `piece` à `rest`, deux surfaces fermées qui se croisent : seuls les croisements autour du
+/// morceau sont découpés, le reste du modèle garde ses faces exactes.
+pub fn unite(rest: &Mesh, piece: &Mesh, smooth: bool, analysis: Analysis<'_>) -> Result<Fixed> {
+    let mut joined = crate::plate::combine(rest, piece);
+    analysis.phase("Contrôle avant la soudure");
+    let mut before = super::check_with(&joined, analysis);
+    analysis.ensure_active()?;
+    // La grille du contrôle suit la boîte du modèle, que le déplacement change : des faces à la limite
+    // de sa précision s'y écrasent, sur le morceau comme ailleurs. Elles partent sans changer la forme.
+    if before.open_edges == 0 && (before.degenerate > 0 || before.duplicate_faces > 0) {
+        analysis.phase("Nettoyage avant la soudure");
+        joined = super::repair_surface(&joined, smooth, false, analysis).0;
+        before = super::check_with(&joined, analysis);
+        analysis.ensure_active()?;
+    }
+    ensure!(before.local_ready(), "Le modèle a des défauts : le réparer d'abord");
+    ensure!(!before.intersections_limited, "Le contrôle du modèle est resté incomplet ; le modèle est conservé");
+    let fixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arrange(&joined, before, analysis, 1, None, false, false, Some(region(piece)))
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("La soudure a rencontré une configuration numérique ambiguë ; le modèle est conservé")))?;
+    analysis.ensure_active()?;
+    Ok(fixed)
+}
+
+/// Boîte à peine élargie autour d'un maillage.
+fn region(mesh: &Mesh) -> [DVec3; 2] {
+    let (lo, hi) = mesh.positions.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), p| {
         let p = Vec3::from(*p).as_dvec3();
         (lo.min(p), hi.max(p))
     });
     let margin = DVec3::splat((hi - lo).length() * 1e-3);
-    let region = [lo - margin, hi + margin];
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arrange(&joined, before, analysis, 1, None, false, false, Some(region))))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("La découpe a rencontré une configuration numérique ambiguë")))
+    [lo - margin, hi + margin]
 }
 
 pub(super) fn repair_checked(

@@ -1,6 +1,6 @@
 [package]
 name = "orbite"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Visualiseur 3D rapide (STL, OBJ, GLB, PLY, 3MF, OFF, STEP) avec rendu GPU et conversion de formats"

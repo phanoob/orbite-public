@@ -27,6 +27,7 @@ mod slicer;
 mod cleanup;
 mod print;
 mod cut;
+mod unite;
 #[cfg(test)]
 mod tests;
 
@@ -606,6 +607,7 @@ pub struct App {
     component_ready_view: Option<ComponentView>,
     component_job: Option<(Arc<Model>, ComponentView, Receiver<crate::mesh::Mesh>)>,
     component_view: ComponentView,
+    unite: unite::Panel,
     show_components: bool,
     /// Onglet Impression : carte des parois trop fines.
     thin: print::ThinWalls,
@@ -675,6 +677,7 @@ impl App {
             component_ready_view: None,
             component_job: None,
             component_view: ComponentView::default(),
+            unite: unite::Panel::default(),
             show_components: false,
             thin: Default::default(),
             section: Default::default(),
@@ -895,6 +898,7 @@ impl App {
         self.component_ready_view = None;
         self.component_job = None;
         self.component_view = ComponentView::default();
+        self.unite.reset();
         self.show_components = false;
         self.thin.reset();
         if self.thin.show { self.start_thin(ctx); }
@@ -1087,6 +1091,10 @@ impl App {
 
     fn undo(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.editing.is_some() {
+            return;
+        }
+        if self.show_components && self.put_piece_back(ctx) {
+            self.toast(ctx, "Morceau remis à sa place", false, None);
             return;
         }
         if let Some(prev) = self.history.pop()
@@ -1310,6 +1318,7 @@ impl App {
         }
         self.poll_thin(ctx, frame);
         self.poll_orientation();
+        self.poll_approach(ctx);
         if let Some((source, view, rx)) = &self.component_job
             && let Ok(mesh) = rx.try_recv()
         {
@@ -1479,7 +1488,8 @@ impl App {
                             self.s.realistic = !self.s.realistic;
                         }
                         ui.add_space(4.0);
-                        let can_undo = !self.history.is_empty() && self.editing.is_none();
+                        let moved = self.show_components && self.component_view.moved.is_some();
+                        let can_undo = (moved || !self.history.is_empty()) && self.editing.is_none();
                         if ui
                             .add_enabled(can_undo, egui::Button::new(RichText::new("↶").size(16.0)).frame(false))
                             .on_hover_text("Annuler la dernière retouche (Ctrl+Z)")
@@ -2083,7 +2093,8 @@ impl App {
 
     fn frame_piece(&mut self, piece: usize) {
         if let Some((min, max)) = self.components.as_ref().and_then(|c| c.bounds(piece)) {
-            self.frame_component_bounds(min, max);
+            let by = self.component_view.offset(piece);
+            self.frame_component_bounds(min + by, max + by);
         }
     }
 
@@ -2154,6 +2165,7 @@ impl App {
                     if ui.add_enabled(components.pieces.len() > 1, egui::Button::new("Supprimer"))
                         .on_hover_text("Retire uniquement ce morceau du modèle. Annulable avec Ctrl+Z.").clicked() { delete = Some(piece); }
                 });
+                self.unite_controls(ui, piece, components.pieces.len());
             }
             ui.horizontal(|ui| {
                 if ui.button("Tout afficher").clicked() { self.component_view.show_all(); self.fit(); }
@@ -2493,7 +2505,7 @@ impl App {
                 let shift = ui.input(|i| i.modifiers.shift);
                 let d = resp.drag_delta();
                 // Le gizmo du plan de coupe prend la souris avant la caméra
-                if self.cut_gizmo(&resp, &ctx) {
+                if self.cut_gizmo(&resp, &ctx) || self.unite_gizmo(&resp, &ctx) {
                 } else if resp.dragged_by(egui::PointerButton::Primary) && !shift {
                     self.camera.orbit(d.x, d.y);
                 } else if resp.dragged_by(egui::PointerButton::Secondary)
@@ -2577,7 +2589,7 @@ impl App {
                         measure_hover = Some(point);
                         if resp.clicked_by(egui::PointerButton::Primary) { self.measure.add(point,model.unit_mm); ctx.request_repaint(); }
                     }
-                } else if resp.clicked_by(egui::PointerButton::Primary) {
+                } else if resp.clicked_by(egui::PointerButton::Primary) && !self.placing_piece() {
                     let selected = hit.map(|h| h.piece);
                     if selected != self.component_view.selected { self.component_view.selected=selected; self.start_component_mesh(&ctx); }
                     if resp.double_clicked() && let Some(piece)=selected { self.frame_piece(piece); }
@@ -2633,6 +2645,7 @@ impl App {
             self.paint_hollow_picks(ui.painter(),rect,mvp,hole_hover);
             if self.s.tab == Tab::Retouch { self.paint_text_preview(ui.painter(), rect, mvp, text_hover); }
             self.paint_cut(ui.painter(), rect, mvp);
+            self.paint_unite(ui.painter(), rect, mvp);
             self.paint_plate(ui.painter(), rect, mvp);
             self.overlays(ui, frame, rect);
         });

@@ -29,6 +29,7 @@ mod theme;
 mod text3d;
 mod thickness;
 mod thumb;
+mod unite;
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};

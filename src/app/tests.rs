@@ -89,6 +89,7 @@ impl Harness {
             self.tick(Vec::new());
             if self.app.report_job.is_none()
                 && self.app.component_job.is_none()
+                && !self.app.unite.busy()
                 && self.app.editing.is_none()
                 && self.app.exporting.is_none()
                 && !self.app.thin.busy()
@@ -1167,4 +1168,92 @@ fn a_lithophane_written_in_centimetres_is_made_opaque_enough_to_read() {
     let opened = |mesh: crate::mesh::Mesh| cube_model(1.0).with_mesh(mesh, false).recognized();
     assert_eq!(litho_density(&opened(mesh.clone())), LITHO_DENSITY);
     assert_eq!(litho_density(&opened(mesh.scaled([0.1, 0.1, 0.1]))), LITHO_DENSITY * 10.0);
+}
+
+/// Le cube de 10 et le petit pavé, à 0,5 mm au-dessus, avec la liste des morceaux ouverte sur le petit.
+fn two_solids() -> Harness {
+    let mut h = Harness::new();
+    let model = h.app.model.as_ref().unwrap().with_mesh(crate::unite::tests::separated(), false);
+    let (ctx, frame) = (h.ctx.clone(), eframe::Frame::_new_kittest());
+    h.app.on_loaded(&ctx, &frame, model);
+    h.settle();
+    h.click("Morceaux");
+    h.click("2 · 12 triangles");
+    assert_eq!(h.app.component_view.selected, Some(1));
+    h
+}
+
+#[test]
+fn a_piece_is_approached_united_and_undone() {
+    let mut h = two_solids();
+    let source = h.app.model.clone().unwrap();
+    h.click("Rapprocher");
+    let offset = h.app.component_view.offset(1);
+    assert!((offset - glam::Vec3::new(0.0, 0.0, -0.8)).length() < 1e-4, "{offset}");
+    // Seul l'affichage a bougé.
+    assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &source));
+    assert!(h.app.history.is_empty());
+    let shown = h.app.component_mesh.as_ref().unwrap().stats();
+    assert!((shown.max.z - 12.7).abs() < 1e-4, "{}", shown.max.z);
+    h.click("Unir");
+    assert_eq!(h.app.history.len(), 1, "{:?}", h.app.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    let united = h.app.model.clone().unwrap();
+    assert_eq!(repair::check(&united.mesh).shells, 1);
+    assert_eq!(h.app.component_view.moved, None);
+    h.click("↶ Annuler");
+    assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &source));
+}
+
+#[test]
+fn uniting_a_piece_that_does_not_touch_says_so_and_changes_nothing() {
+    let mut h = two_solids();
+    let source = h.app.model.clone().unwrap();
+    h.click("Unir");
+    assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &source));
+    assert!(h.app.history.is_empty());
+    assert!(h.app.toasts.iter().any(|t| t.error && t.text.contains("ne touche pas")));
+    assert_eq!(h.app.component_view.selected, Some(1));
+}
+
+#[test]
+fn arrows_move_the_piece_without_turning_the_view_and_undo_puts_it_back() {
+    let mut h = two_solids();
+    let source = h.app.model.clone().unwrap();
+    h.click("Déplacer");
+    // La vue d'essai est très étroite : prendre du recul pour voir les flèches.
+    h.app.camera.goal.distance *= 3.0;
+    for _ in 0..2000 {
+        if h.app.camera.cur == h.app.camera.goal { break; }
+        h.tick(Vec::new());
+    }
+    let pose = h.app.camera.goal;
+    let arrows = h.app.unite_arrows().expect("flèches affichées");
+    let (tip, rate) = arrows.arrows[2].expect("flèche visible");
+    let from = arrows.center + (tip - arrows.center) * 0.8;
+    assert_eq!(arrows.pick(from).map(|a| a.0), Some(2));
+    let to = from + rate.normalized() * 30.0;
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.tick(vec![egui::Event::PointerMoved(from), press(from, true)]);
+    for i in 1..=10 {
+        h.tick(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 10.0))]);
+    }
+    h.tick(vec![press(to, false)]);
+    h.settle();
+    let offset = h.app.component_view.offset(1);
+    assert!((offset.z - 30.0 / rate.length()).abs() < 0.05 && offset.x == 0.0 && offset.y == 0.0, "{offset}");
+    assert!(h.app.camera.goal == pose, "la vue a tourné");
+    assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &source));
+    assert!((h.app.component_mesh.as_ref().unwrap().stats().max.z - 13.5 - offset.z).abs() < 1e-3);
+    // Un clic à côté garde la sélection pendant le placement.
+    let aside = h.app.test_viewport.unwrap().left_center() + egui::vec2(30.0, 0.0);
+    h.tick(vec![egui::Event::PointerMoved(aside), press(aside, true)]);
+    h.tick(vec![press(aside, false)]);
+    h.settle();
+    assert_eq!(h.app.component_view.selected, Some(1));
+    // Ctrl+Z remet d'abord le morceau à sa place.
+    let (ctx, frame) = (h.ctx.clone(), eframe::Frame::_new_kittest());
+    h.app.undo(&ctx, &frame);
+    h.settle();
+    assert_eq!(h.app.component_view.moved, None);
+    assert!((h.app.component_mesh.as_ref().unwrap().stats().max.z - 13.5).abs() < 1e-4);
 }

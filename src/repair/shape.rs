@@ -107,7 +107,7 @@ impl Deviation {
 }
 
 /// Point de la surface le plus proche de chaque point, sur tous les cœurs.
-pub(super) fn closest_points(surface: &Mesh, tree: &Bvh, points: &[[f32; 3]]) -> Vec<Vec3> {
+pub fn closest_points(surface: &Mesh, tree: &Bvh, points: &[[f32; 3]]) -> Vec<Vec3> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32);
     let mut out = vec![Vec3::ZERO; points.len()];
     if points.is_empty() {
