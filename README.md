@@ -119,7 +119,7 @@ La sélection, les couleurs et la visibilité fonctionnent aussi en rendu réali
 
 #### Réparer tout un dossier
 
-*Modèle › Réparer un dossier › Choisir un dossier…* répare tous les modèles du dossier choisi (sans ses sous-dossiers), un par un, en fond : le modèle affiché reste utilisable. Chaque fichier passe par le contrôle complet puis le bouton **Réparer**. Les originaux ne sont jamais modifiés : les modèles réparés sont écrits sous le même nom dans le sous-dossier `Réparés`, au même format (STL pour un STEP, GLB pour un glTF). Un modèle déjà prêt à imprimer, ou qu'Orbite ne sait pas rendre imprimable, n'est pas réécrit. Le fichier `Réparés\Bilan.csv` (ouvrable dans un tableur) donne pour chaque fichier le résultat, les défauts avant et après, l'écart de forme et la durée ; « Réparé, à vérifier » signale une forme nettement changée (trous bouchés, parties retracées). **Annuler le dossier** arrête après l'étape en cours.
+*Modèle › Réparer un dossier › Choisir un dossier…* répare tous les modèles du dossier choisi (sans ses sous-dossiers), un par un, en fond : le modèle affiché reste utilisable. Chaque fichier passe par le contrôle complet puis le bouton **Réparer**. Les originaux ne sont jamais modifiés : les modèles réparés sont écrits sous le même nom dans le sous-dossier `Réparés`, au même format (STL pour un STEP, GLB pour un glTF). Aucun fichier déjà présent n'est remplacé : si le nom est pris (deux modèles de même nom, ou dossier déjà réparé une fois), le nouveau fichier est numéroté, par exemple `piece (2).stl`, et le bilan aussi. Un modèle déjà prêt à imprimer, ou qu'Orbite ne sait pas rendre imprimable, n'est pas réécrit. Le fichier `Réparés\Bilan.csv` (ouvrable dans un tableur) donne pour chaque fichier le résultat, les défauts avant et après, l'écart de forme et la durée ; « Réparé, à vérifier » signale une forme nettement changée (trous bouchés, parties retracées). **Annuler le dossier** arrête après l'étape en cours.
 
 #### Voir les défauts sur la pièce
 
@@ -152,6 +152,8 @@ Les aperçus viennent de la petite DLL `orbite_thumbs.dll` (dossier `thumbs/`), 
 La fiche affiche les dimensions, le nombre de triangles, le volume et la surface, utiles pour l'impression 3D.
 
 ### En ligne de commande
+
+`--repair-folder` renvoie 0 si tous les modèles sont prêts ou réparés, 1 si l'un est en erreur ou si le bilan n'a pas pu être écrit, 2 si la réparation n'a pas suffi pour au moins un modèle.
 
 ```
 orbite --info modele.3mf

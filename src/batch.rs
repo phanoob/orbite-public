@@ -2,8 +2,10 @@
 //! complet, et un bilan `Bilan.csv` résume ce qui a été fait, fichier par fichier.
 //!
 //! Les originaux ne sont jamais touchés : les modèles réparés vont dans un autre dossier, sous le
-//! même nom (avec `-repare` si l'on a choisi d'écrire dans le dossier d'origine). Un modèle déjà prêt
-//! à imprimer, ou que la réparation ne sait pas rendre imprimable, n'est pas réécrit : le bilan le dit.
+//! même nom (avec `-repare` si l'on a choisi d'écrire dans le dossier d'origine). Aucun fichier déjà
+//! là n'est remplacé : si le nom est pris, le nouveau reçoit un numéro, « piece (2).stl ». Un modèle
+//! déjà prêt à imprimer, ou que la réparation ne sait pas rendre imprimable, n'est pas réécrit : le
+//! bilan le dit.
 
 use crate::export::{self, Format};
 use crate::repair::{self, Analysis, Progress};
@@ -89,8 +91,9 @@ fn output_format(input: &Path) -> Format {
     Format::for_path(input, false).unwrap_or(Format::StlBinary)
 }
 
-/// Où écrire le modèle réparé : même nom dans `out_dir`, jamais sur l'original.
-pub fn output_path(input: &Path, out_dir: &Path) -> PathBuf {
+/// Nom voulu pour le modèle réparé : même nom dans `out_dir`, jamais sur l'original.
+/// `claim` le numérote s'il est déjà pris.
+fn output_path(input: &Path, out_dir: &Path) -> PathBuf {
     let format = output_format(input);
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "modele".into());
     let same_dir = input.parent().is_some_and(|p| same_path(p, out_dir));
@@ -103,6 +106,38 @@ fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Crée un fichier vide sous le nom voulu, ou sous « nom (2) », « nom (3) »… s'il est pris.
+/// La création échoue si le fichier existe : rien n'est jamais remplacé, ni un original, ni le
+/// résultat d'un autre modèle, ni celui d'un lancement précédent.
+fn claim(wanted: &Path) -> std::io::Result<PathBuf> {
+    let dir = wanted.parent().unwrap_or(Path::new("."));
+    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = wanted.extension().unwrap_or_default().to_string_lossy().into_owned();
+    // Un OBJ écrit aussi `nom.mtl` et `nom_texture0.png` à côté : ils doivent être libres aussi.
+    let beside: Vec<String> = if ext.eq_ignore_ascii_case("obj") {
+        std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().to_lowercase())).collect()
+    } else {
+        Vec::new()
+    };
+    for n in 1u32.. {
+        let stem = if n == 1 { stem.clone() } else { format!("{stem} ({n})") };
+        let lower = stem.to_lowercase();
+        let (mtl, texture) = (format!("{lower}.mtl"), format!("{lower}_texture"));
+        if beside.iter().any(|f| *f == mtl || f.starts_with(&texture)) {
+            continue;
+        }
+        let path = dir.join(format!("{stem}.{ext}"));
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // Windows répond « accès refusé » quand un dossier porte ce nom.
+            Err(_) if path.exists() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Répare un fichier et écrit le résultat s'il est prêt à imprimer.
@@ -156,11 +191,13 @@ pub fn repair_file(input: &Path, out_dir: &Path, remove_small: bool, progress: &
         let outcome = if progress.cancelled() { Outcome::Cancelled } else { Outcome::NotRecovered };
         return done(entry, outcome, format!("{verdict} Rien d'écrit."));
     }
-    let output = output_path(input, out_dir);
-    if let Err(e) = std::fs::create_dir_all(out_dir)
-        .map_err(anyhow::Error::from)
-        .and_then(|_| export::save(&fixed.mesh, model.up, model.unit_mm, output_format(input), &output))
-    {
+    let output = match std::fs::create_dir_all(out_dir).and_then(|_| claim(&output_path(input, out_dir))) {
+        Ok(p) => p,
+        Err(e) => return done(entry, Outcome::Failed, format!("{verdict} Écriture impossible : {e}")),
+    };
+    if let Err(e) = export::save(&fixed.mesh, model.up, model.unit_mm, output_format(input), &output) {
+        // Le fichier vient d'être créé ici : ne pas laisser un modèle à moitié écrit.
+        let _ = std::fs::remove_file(&output);
         return done(entry, Outcome::Failed, format!("{verdict} Écriture impossible : {e}"));
     }
     entry.output = Some(output);
@@ -215,11 +252,25 @@ pub fn summary(entries: &[Entry]) -> String {
     format!("{} fichier(s) : {}", entries.len(), parts.join(", "))
 }
 
+/// Écrit le bilan sans remplacer celui d'avant : ses lignes désignent des fichiers toujours là.
 pub fn write_report(out_dir: &Path, entries: &[Entry]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(out_dir)?;
-    let path = out_dir.join(REPORT_FILE);
+    let path = claim(&out_dir.join(REPORT_FILE))?;
     std::fs::write(&path, report_csv(entries))?;
     Ok(path)
+}
+
+/// Code de sortie du lot : 0 si tout est prêt ou réparé, 1 si un modèle est en erreur (ou annulé),
+/// 2 si la réparation n'a pas suffi pour au moins un modèle, sans autre erreur.
+fn exit_code(entries: &[Entry]) -> i32 {
+    let any = |o: Outcome| entries.iter().any(|e| e.outcome == o);
+    if any(Outcome::Failed) || any(Outcome::Cancelled) {
+        1
+    } else if any(Outcome::NotRecovered) {
+        2
+    } else {
+        0
+    }
 }
 
 /// `orbite --repair-folder <dossier> [dossier_sortie]`
@@ -254,9 +305,12 @@ pub fn cli(args: &[std::ffi::OsString]) -> i32 {
     }
     match write_report(&out_dir, &entries) {
         Ok(p) => println!("{}\nBilan : {}", summary(&entries), p.display()),
-        Err(e) => eprintln!("{}\nBilan impossible à écrire : {e}", summary(&entries)),
+        Err(e) => {
+            eprintln!("{}\nBilan impossible à écrire : {e}", summary(&entries));
+            return 1;
+        }
     }
-    0
+    exit_code(&entries)
 }
 
 #[cfg(test)]
@@ -309,6 +363,137 @@ mod tests {
         assert_eq!(text.lines().count(), 4);
         assert!(text.contains("a-troue.stl;Réparé, à vérifier;"), "{text}");
         assert!(summary(&entries).starts_with("3 fichier(s) : 1 réparé(s)"), "{}", summary(&entries));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scaled(open: bool, size: f32) -> crate::mesh::Mesh {
+        let mut mesh = cube(open);
+        for p in mesh.positions.iter_mut().flatten() {
+            *p *= size / 20.0;
+        }
+        mesh
+    }
+
+    fn size_of(path: &Path) -> f32 {
+        let model = crate::import::load(path).unwrap();
+        let x: Vec<f32> = model.mesh.positions.iter().map(|p| p[0] * model.unit_mm).collect();
+        x.iter().copied().fold(f32::MIN, f32::max) - x.iter().copied().fold(f32::MAX, f32::min)
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orbite-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(dir: &Path, out: &Path) -> Vec<Entry> {
+        let progress = Progress::default();
+        let entries: Vec<_> = files_in(dir).unwrap().iter().map(|f| repair_file(f, out, true, &progress)).collect();
+        write_report(out, &entries).unwrap();
+        entries
+    }
+
+    #[test]
+    fn two_models_with_the_same_name_are_both_kept_run_after_run() {
+        let dir = fresh_dir("homonymes");
+        let up = crate::mesh::UpAxis::Z;
+        // STEP et autres formats sans écriture sortent en STL ; ici, deux sources visent « piece.stl ».
+        export::save(&scaled(true, 20.0), up, 1.0, Format::StlBinary, &dir.join("piece.stl")).unwrap();
+        export::save(&scaled(true, 60.0), up, 1.0, Format::StlBinary, &dir.join("autre.stl")).unwrap();
+        let out = dir.join(OUTPUT_DIR);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("PIECE.STL"), b"resultat d'un autre modele").unwrap();
+        let originals = [std::fs::read(dir.join("piece.stl")).unwrap(), std::fs::read(dir.join("autre.stl")).unwrap()];
+
+        let mut written = Vec::new();
+        for _ in 0..2 {
+            for e in run(&dir, &out) {
+                assert!(e.outcome.written(), "{e:?}");
+                let expected = if e.name() == "piece.stl" { 20.0 } else { 60.0 };
+                written.push((e.output.unwrap(), expected));
+            }
+        }
+        for (path, expected) in &written {
+            assert!((size_of(path) - expected).abs() < 0.01, "{}", path.display());
+        }
+        let mut names: Vec<_> = written.iter().map(|(p, _)| p.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert_eq!(std::fs::read(out.join("PIECE.STL")).unwrap(), b"resultat d'un autre modele");
+        assert!(out.join(REPORT_FILE).is_file() && out.join("Bilan (2).csv").is_file());
+        assert_eq!([std::fs::read(dir.join("piece.stl")).unwrap(), std::fs::read(dir.join("autre.stl")).unwrap()], originals);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_glb_and_a_gltf_with_the_same_name_do_not_replace_each_other() {
+        let dir = fresh_dir("glb-gltf");
+        let up = crate::mesh::UpAxis::Z;
+        export::save(&scaled(true, 20.0), up, 1.0, Format::Glb, &dir.join("piece.glb")).unwrap();
+        // Même modèle en 60 mm, dont on sépare le JSON et les données pour en faire un .gltf.
+        let big = dir.join("grand.tmp");
+        export::save(&scaled(true, 60.0), up, 1.0, Format::Glb, &big).unwrap();
+        let glb = std::fs::read(&big).unwrap();
+        std::fs::remove_file(&big).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let mut json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        json["buffers"][0]["uri"] = "piece.bin".into();
+        std::fs::write(dir.join("piece.gltf"), json.to_string()).unwrap();
+        std::fs::write(dir.join("piece.bin"), &glb[28 + json_len..]).unwrap();
+
+        let entries = run(&dir, &dir.join(OUTPUT_DIR));
+        assert_eq!(entries.len(), 2);
+        for e in &entries {
+            assert!(e.outcome.written(), "{e:?}");
+            let expected = if e.name() == "piece.glb" { 20.0 } else { 60.0 };
+            assert!((size_of(e.output.as_ref().unwrap()) - expected).abs() < 0.01, "{e:?}");
+        }
+        assert_ne!(entries[0].output, entries[1].output);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_source_named_like_a_result_is_not_replaced() {
+        let dir = fresh_dir("meme-dossier");
+        let up = crate::mesh::UpAxis::Z;
+        export::save(&scaled(true, 20.0), up, 1.0, Format::StlBinary, &dir.join("piece.stl")).unwrap();
+        export::save(&scaled(false, 55.0), up, 1.0, Format::StlBinary, &dir.join("piece-repare.stl")).unwrap();
+        let ready = std::fs::read(dir.join("piece-repare.stl")).unwrap();
+        let entries = run(&dir, &dir);
+        assert_eq!(std::fs::read(dir.join("piece-repare.stl")).unwrap(), ready, "{entries:?}");
+        let output = entries.iter().find_map(|e| e.output.clone()).unwrap();
+        assert_eq!(output, dir.join("piece-repare (2).stl"));
+        assert!((size_of(&output) - 20.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_obj_also_spares_the_files_written_beside_it() {
+        let dir = fresh_dir("annexes");
+        std::fs::write(dir.join("Piece.mtl"), b"a").unwrap();
+        std::fs::write(dir.join("piece (2)_texture0.png"), b"b").unwrap();
+        assert_eq!(claim(&dir.join("piece.obj")).unwrap(), dir.join("piece (3).obj"));
+        assert_eq!(claim(&dir.join("piece.stl")).unwrap(), dir.join("piece.stl"));
+        assert_eq!(claim(&dir.join("piece.stl")).unwrap(), dir.join("piece (2).stl"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_exit_code_tells_a_script_when_a_model_is_unusable() {
+        let dir = fresh_dir("codes");
+        let args = |d: &Path| vec!["--repair-folder".into(), d.as_os_str().to_owned()];
+        export::save(&cube(false), crate::mesh::UpAxis::Z, 1.0, Format::StlBinary, &dir.join("bon.stl")).unwrap();
+        assert_eq!(cli(&args(&dir)), 0, "un lot déjà prêt est un succès");
+        std::fs::write(dir.join("casse.stl"), b"pas un modele").unwrap();
+        assert_eq!(cli(&args(&dir)), 1);
+        let mut entries = run(&dir, &dir.join(OUTPUT_DIR));
+        entries.retain(|e| e.outcome == Outcome::AlreadyReady);
+        entries[0].outcome = Outcome::NotRecovered;
+        assert_eq!(exit_code(&entries), 2);
+        entries[0].outcome = Outcome::RepairedWithCaution;
+        assert_eq!(exit_code(&entries), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
