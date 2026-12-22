@@ -6,6 +6,7 @@ use crate::diagnostics::{self, Kind};
 use crate::export::{self, Format};
 use crate::import;
 use crate::lithophane;
+use crate::showcase;
 use crate::mesh::{Model, UpAxis};
 use crate::measure::Measure;
 use crate::pathtrace;
@@ -23,6 +24,8 @@ use std::sync::mpsc::{Receiver, channel};
 mod batch;
 mod hollow;
 mod text;
+mod laser;
+mod leave;
 mod slicer;
 mod cleanup;
 mod print;
@@ -51,6 +54,7 @@ pub enum Tab {
     Retouch,
     Look,
     Lithophane,
+    Laser,
     Cut,
     Print,
     Help,
@@ -79,6 +83,9 @@ pub struct Settings {
     wood: bool,
     backlit: bool,
     litho: lithophane::Params,
+    /// Cadre (sa propre boîte) montré autour des lithophanies, jamais exporté.
+    showcase: Option<PathBuf>,
+    show_showcase: bool,
     up: Option<UpAxis>,
     quick_export: bool,
     last_format: Format,
@@ -96,6 +103,7 @@ pub struct Settings {
     remove_small: bool,
     hollow: hollow::HollowSettings,
     text: text::TextSettings,
+    laser: laser::LaserSettings,
     slicer: slicer::SlicerSettings,
     cleanup: crate::cleanup::Params,
     cut: crate::cut::Params,
@@ -128,6 +136,8 @@ impl Default for Settings {
             wood: false,
             backlit: false,
             litho: Default::default(),
+            showcase: None,
+            show_showcase: true,
             up: None,
             quick_export: false,
             last_format: Format::StlBinary,
@@ -145,6 +155,7 @@ impl Default for Settings {
             remove_small: true,
             hollow: Default::default(),
             text: Default::default(),
+            laser: Default::default(),
             slicer: Default::default(),
             cleanup: Default::default(),
             cut: Default::default(),
@@ -158,11 +169,15 @@ impl Default for Settings {
 
 /// Cadrage d'un modèle : repère monde, centre, rayon, sol.
 fn scene_of(m: &Model, up: UpAxis) -> Scene {
+    scene_around(m.stats.min, m.stats.max, up)
+}
+
+/// Scène qui cadre une boîte (unités du fichier).
+fn scene_around(mn: Vec3, mx: Vec3, up: UpAxis) -> Scene {
     let model_mat = match up {
         UpAxis::Y => Mat4::IDENTITY,
         UpAxis::Z => Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
     };
-    let (mn, mx) = (m.stats.min, m.stats.max);
     let mut wmin = Vec3::splat(f32::MAX);
     let mut wmax = Vec3::splat(f32::MIN);
     for i in 0..8 {
@@ -585,6 +600,8 @@ struct Scene {
 pub struct App {
     #[cfg(test)]
     test_viewport: Option<egui::Rect>,
+    /// Taille de fenêtre mémorisée (voir `fenetre`).
+    fenetre: crate::fenetre::Garde,
     s: Settings,
     renderer: Option<Renderer>,
     camera: Camera,
@@ -624,6 +641,8 @@ pub struct App {
     rebuild_step_mm: f32,
     /// Versions précédentes du modèle, la plus récente à la fin.
     history: Vec<Arc<Model>>,
+    /// Retouches non exportées.
+    leave: leave::Guard,
     /// Scène du rendu réaliste en préparation.
     pt_job: Option<Receiver<pathtrace::Scene>>,
     pt_samples: u32,
@@ -638,6 +657,15 @@ pub struct App {
     dims_for: usize,
     /// Image choisie pour la lithophanie.
     litho_image: Option<PathBuf>,
+    /// Cadre d'aperçu lu, lecture en cours, et lithophanie posée dedans (affichée à la place du
+    /// modèle).
+    frame: Option<Arc<showcase::Frame>>,
+    frame_job: Option<Receiver<Result<showcase::Frame>>>,
+    framed: Option<Arc<crate::mesh::Mesh>>,
+    /// Le cadre a changé : l'affichage est à refaire.
+    framed_dirty: bool,
+    /// Onglet Laser.
+    laser: laser::LaserPanel,
     /// Onglet Découpe.
     cut: cut::Panel,
     /// Onglet Modèle › Réparer un dossier.
@@ -656,6 +684,7 @@ impl App {
         let mut app = Self {
             #[cfg(test)]
             test_viewport: None,
+            fenetre: crate::fenetre::Garde::new(cc.storage),
             s,
             renderer,
             camera: Camera::default(),
@@ -689,6 +718,7 @@ impl App {
             slicer: Default::default(),
             rebuild_step_mm: 0.0,
             history: Vec::new(),
+            leave: Default::default(),
             pt_job: None,
             pt_samples: 0,
             pt_busy: false,
@@ -698,10 +728,18 @@ impl App {
             dims: [0.0; 3],
             dims_for: 0,
             litho_image: None,
+            frame: None,
+            frame_job: None,
+            framed: None,
+            framed_dirty: false,
+            laser: Default::default(),
             cut: Default::default(),
             batch: Default::default(),
             toasts: Vec::new(),
         };
+        if let Some(path) = app.s.showcase.clone() {
+            app.load_frame(&cc.egui_ctx, path);
+        }
         if let Some(p) = open {
             app.open(&cc.egui_ctx, p);
         }
@@ -757,13 +795,40 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         std::thread::spawn(move || {
-            let _ = tx.send(lithophane::model(&path, &params));
+            let _ = tx.send(import::guarded(|| lithophane::model(&path, &params)));
             ctx2.request_repaint();
         });
         self.loading = Some((name, rx));
     }
 
+    /// Lit le cadre d'aperçu dans un fil à part.
+    fn load_frame(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        self.s.showcase = Some(path.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(import::guarded(|| showcase::load(&path)));
+            ctx2.request_repaint();
+        });
+        self.frame_job = Some(rx);
+    }
+
+    /// La lithophanie posée dans le cadre d'aperçu, s'il est choisi et montré.
+    fn framed_for(&self, model: &Model) -> Option<Arc<crate::mesh::Mesh>> {
+        if !self.s.show_showcase {
+            return None;
+        }
+        let frame = self.frame.as_ref()?;
+        showcase::combine(model, frame).map(Arc::new)
+    }
+
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !self.must_ask(leave::Leaving::Open(path.clone())) {
+            self.open_now(ctx, path);
+        }
+    }
+
+    fn open_now(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.s.last_dir = path.parent().map(Path::to_path_buf);
         if lithophane::is_image(&path) {
             self.litho_image = Some(path);
@@ -798,7 +863,14 @@ impl App {
             self.scene = None;
             return;
         };
-        let scene = scene_of(m, m.shown_up(self.s.up));
+        let up = m.shown_up(self.s.up);
+        let scene = match &self.framed {
+            Some(f) => {
+                let st = f.stats();
+                scene_around(st.min, st.max, up)
+            }
+            None => scene_of(m, up),
+        };
         self.camera.radius = scene.radius;
         self.scene = Some(scene);
     }
@@ -877,13 +949,16 @@ impl App {
 
     /// Affiche un modèle (ouvert ou retouché) ; faux si la carte graphique le refuse.
     fn show_model(&mut self, ctx: &egui::Context, frame: &eframe::Frame, model: Arc<Model>) -> bool {
+        let framed = self.framed_for(&model);
         if let (Some(r), Some(rs)) = (&mut self.renderer, frame.wgpu_render_state())
-            && let Err(e) = r.set_mesh(rs, &model.mesh)
+            && let Err(e) = r.set_mesh(rs, framed.as_deref().unwrap_or(&model.mesh))
         {
             self.toast(ctx, e.to_string(), true, None);
             return false;
         }
         self.model = Some(model.clone());
+        self.framed = framed;
+        self.framed_dirty = false;
         self.edges_job = None;
         self.pt_job = None;
         self.report = None;
@@ -1111,7 +1186,7 @@ impl App {
             return;
         }
         let Some(m) = self.model.clone() else { return };
-        let colored = self.display_override();
+        let colored = self.display_override().or_else(|| self.framed.clone());
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -1142,7 +1217,11 @@ impl App {
         let r = r
             .capture(rs)
             .ok_or_else(|| anyhow::anyhow!("lecture de l'image impossible"))
-            .and_then(|img| Ok(img.save(&path)?));
+            .and_then(|img| {
+                let mut png = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut png, image::ImageFormat::Png)?;
+                export::write_file(&path, png.get_ref())
+            });
         match r {
             Ok(()) => self.toast(ctx, "Image enregistrée", false, Some(path)),
             Err(e) => self.toast(ctx, format!("Échec de l'enregistrement : {e}"), true, None),
@@ -1155,7 +1234,7 @@ impl App {
             return;
         }
         let Some(m) = self.model.clone() else { return };
-        let colored = self.display_override();
+        let colored = self.display_override().or_else(|| self.framed.clone());
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -1214,6 +1293,8 @@ impl App {
             d.save_file()
         };
         let Some(path) = path else { return };
+        let total = components.as_ref().map_or(0, |c| c.pieces.len());
+        self.export_started(&model, piece.map(|index| leave::Piece { index, total }));
         let up = self.up();
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
@@ -1247,6 +1328,7 @@ impl App {
             && let Ok(r) = rx.try_recv()
         {
             self.exporting = None;
+            self.export_ended(r.is_ok());
             match r {
                 Ok((p, size, ms)) => {
                     let name = p
@@ -1261,6 +1343,30 @@ impl App {
                     );
                 }
                 Err(e) => self.toast(ctx, format!("Échec de l'export : {e}"), true, None),
+            }
+        }
+        if let Some(rx) = &self.frame_job
+            && let Ok(r) = rx.try_recv()
+        {
+            self.frame_job = None;
+            match r {
+                Ok(f) => {
+                    self.frame = Some(Arc::new(f));
+                    self.framed_dirty = true;
+                }
+                Err(e) => {
+                    self.toast(ctx, format!("Cadre illisible : {e}"), true, None);
+                    self.s.showcase = None;
+                }
+            }
+        }
+        if self.framed_dirty {
+            self.framed_dirty = false;
+            if let Some(m) = self.model.clone() {
+                self.framed = self.framed_for(&m);
+                self.rebuild_scene();
+                self.fit();
+                self.refresh_display_mesh(ctx, frame);
             }
         }
         if let Some((_, src, rx)) = &self.editing
@@ -1585,6 +1691,7 @@ impl App {
                         (Tab::Retouch, "Retouche"),
                         (Tab::Look, "Apparence"),
                         (Tab::Lithophane, "Lithophanie"),
+                        (Tab::Laser, "Laser"),
                         (Tab::Cut, "Découpe"),
                         (Tab::Print, "Impression"),
                         (Tab::Help, "Aide"),
@@ -1602,6 +1709,7 @@ impl App {
                         Tab::Retouch => self.retouch_tab(ui, frame),
                         Tab::Look => self.look_tab(ui, frame),
                         Tab::Lithophane => self.lithophane_tab(ui),
+                        Tab::Laser => self.laser_tab(ui),
                         Tab::Cut => self.cut_tab(ui, frame),
                         Tab::Print => self.print_tab(ui, frame),
                         Tab::Help => self.help_tab(ui),
@@ -2117,7 +2225,7 @@ impl App {
 
     fn refresh_display_mesh(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(model) = self.model.clone() else { return };
-        let colored = self.display_override();
+        let colored = self.display_override().or_else(|| self.framed.clone());
         if let (Some(renderer), Some(rs)) = (&mut self.renderer, frame.wgpu_render_state())
             && let Err(error) = renderer.set_mesh(rs, colored.as_deref().unwrap_or(&model.mesh))
         {
@@ -2399,13 +2507,70 @@ impl App {
         ui.label(format!("Plaque totale : {:.1} × {:.1} mm", p.image_w_mm + 2.0 * p.frame_mm, p.image_h_mm + 2.0 * p.frame_mm));
         ui.add_space(4.0);
         let ready = self.litho_image.is_some() && !busy;
-        if ui.add_enabled_ui(ready, |ui| theme::button(ui, "Générer", true)).inner.clicked() {
+        if ui.add_enabled_ui(ready, |ui| theme::button(ui, "Générer", true)).inner.clicked() && !self.must_ask(leave::Leaving::Lithophane) {
             self.generate_lithophane(&ctx);
         }
         ui.label(
             RichText::new("Une image d'autres proportions est recadrée au centre, sans déformation. Le résultat s'exporte en STL par le menu Exporter ; l'image se lit à l'endroit côté relief.")
                 .color(theme::WEAK),
         );
+        ui.add_space(8.0);
+        self.showcase_section(ui);
+    }
+
+    /// Cadre d'aperçu : sa propre boîte montrée autour de la plaque.
+    fn showcase_section(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        theme::heading(ui, "Cadre d'aperçu");
+        let loading = self.frame_job.is_some();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!loading, egui::Button::new("Choisir le cadre…")).clicked() {
+                let mut d = rfd::FileDialog::new()
+                    .set_title("Cadre ou boîte autour de la lithophanie")
+                    .add_filter("Modèles 3D", import::EXTENSIONS);
+                if let Some(dir) = &self.s.last_dir {
+                    d = d.set_directory(dir);
+                }
+                if let Some(p) = d.pick_file() {
+                    self.load_frame(&ctx, p);
+                }
+            }
+            if self.frame.is_some() && ui.button("Retirer le cadre").clicked() {
+                self.frame = None;
+                self.s.showcase = None;
+                self.framed_dirty = true;
+            }
+            if loading {
+                ui.spinner();
+            }
+        });
+        match &self.frame {
+            Some(f) => {
+                ui.label(&f.name);
+                if ui.checkbox(&mut self.s.show_showcase, "Montrer la plaque dans le cadre").changed() {
+                    self.framed_dirty = true;
+                }
+                if let Some(m) = &self.model
+                    && m.standing.is_some()
+                    && showcase::mismatch(m, f).is_some_and(|e| e > 0.03)
+                {
+                    let [w, h] = f.slot();
+                    ui.label(
+                        RichText::new(format!(
+                            "La plaque n'a pas les proportions de la place prévue dans le cadre ({:.2} : 1) : le cadre suit sa largeur.",
+                            w / h
+                        ))
+                        .color(theme::WEAK),
+                    );
+                }
+            }
+            None => {
+                ui.label(
+                    RichText::new("Ton cadre ou ta boîte (GLB, OBJ, 3MF…), montré autour de la plaque pour voir le résultat ; il n'est jamais exporté. Un rectangle seul dans le modèle marque la place de l'image.")
+                        .color(theme::WEAK),
+                );
+            }
+        }
     }
 
     fn help_tab(&mut self, ui: &mut egui::Ui) {
@@ -3003,6 +3168,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.fenetre.premiere_image(&ctx);
         self.poll_jobs(&ctx, frame);
 
         let dropped: Option<PathBuf> = ctx.input(|i| {
@@ -3016,9 +3182,12 @@ impl eframe::App for App {
         if let Some(p) = dropped {
             self.open(&ctx, p);
         }
-        self.shortcuts(&ctx);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
-            self.undo(&ctx, frame);
+        self.watch_closing(&ctx);
+        if !self.asking() {
+            self.shortcuts(&ctx);
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                self.undo(&ctx, frame);
+            }
         }
         self.toolbar(ui, frame);
         self.side_panel(ui, frame);
@@ -3029,10 +3198,12 @@ impl eframe::App for App {
             self.start_pt(&ctx);
         }
         self.viewport(ui, frame);
+        self.leave_question(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.s);
+        self.fenetre.enregistrer(storage);
     }
 }
 

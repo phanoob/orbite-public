@@ -612,6 +612,7 @@ impl App {
             d = d.set_directory(dir);
         }
         let Some(path) = d.save_file() else { return };
+        self.export_started(&model, Some(super::leave::Piece { index: k, total: pieces.count() }));
         let up = self.up();
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();

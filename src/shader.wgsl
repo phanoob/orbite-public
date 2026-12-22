@@ -71,7 +71,7 @@ struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
+    @location(2) color: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) local: vec3<f32>,
 };
@@ -92,7 +92,7 @@ fn vs_mesh(v: VIn) -> VOut {
     o.clip = u.view_proj * w;
     o.world = w.xyz;
     o.normal = (u.model * vec4(v.normal, 0.0)).xyz;
-    o.color = v.color.rgb;
+    o.color = v.color;
     o.uv = v.uv;
     o.local = v.pos;
     return o;
@@ -126,8 +126,9 @@ fn fs_mesh(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         n = -n;
     }
     var albedo = u.base_color.rgb;
-    if u.params.y > 0.5 {
-        albedo = srgb_to_linear(in.color) * texel;
+    // Alpha de 1/255 : décor d'aperçu, toujours avec sa couleur et sa texture
+    if u.params.y > 0.5 || abs(in.color.a * 255.0 - 1.0) < 0.5 {
+        albedo = srgb_to_linear(in.color.rgb) * texel;
     }
 
     let sky = vec3(0.62, 0.68, 0.80);

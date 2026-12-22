@@ -198,6 +198,23 @@ fn tools() -> Vec<Value> {
                 "max_mm": { "type": "number", "description": "Épaisseur des zones sombres" },
                 "step_mm": { "type": "number", "description": "Distance entre deux points du relief" },
             }), &["image"], false),
+        tool("export_laser", "Fichier pour graveuse laser (bois, cuir, ardoise), sans toucher au modèle ouvert. Source : une image (image) ou un texte (text). Sortie selon l'extension : .png = image en niveaux de gris, tramage ou noir et blanc, avec sa résolution ; .svg ou .dxf = tracés en mm (une image y est tracée en contours au seuil choisi). Noir = pleine puissance, transparent = blanc. En SVG, remplissage noir pour graver la surface, ou trait rouge (line) pour découper ou marquer. Refuse d'écraser un fichier sans overwrite.",
+            json!({
+                "output": { "type": "string", "description": "Chemin absolu du fichier à écrire (.png, .svg ou .dxf)" },
+                "image": { "type": "string", "description": "Chemin absolu de l'image (PNG, JPEG, WebP)" },
+                "text": { "type": "string", "description": "Texte à graver (plusieurs lignes possibles), au lieu d'une image" },
+                "size_mm": { "type": "number", "description": "Texte : hauteur des majuscules (10 par défaut)" },
+                "font": { "type": "string", "description": "Texte : nom d'une police du système ou chemin d'un fichier de police" },
+                "width_mm": { "type": "number", "description": "Image : largeur gravée (100 par défaut)" },
+                "height_mm": { "type": "number", "description": "Image : hauteur ; absente, elle suit les proportions (sinon recadrage au centre)" },
+                "dpi": { "type": "number", "description": "PNG : points par pouce (254 = un point tous les 0,1 mm)" },
+                "shading": { "type": "string", "enum": ["gris", "tramage", "seuil"], "description": "PNG : rendu des gris" },
+                "threshold": { "type": "number", "description": "Seuil du noir et blanc et du tracé, de 0 à 1 (0,5)" },
+                "gamma": { "type": "number", "description": "Au-dessus de 1, les gris moyens foncissent" },
+                "invert": { "type": "boolean", "description": "Échange clair et sombre" },
+                "line": { "type": "boolean", "description": "SVG : contours en trait rouge au lieu du remplissage noir" },
+                "overwrite": { "type": "boolean", "description": "Remplacer un fichier existant (défaut : non)" },
+            }), &["output"], false),
         tool("show_in_window", "Ouvre le modèle dans une fenêtre Orbite, pour que l'utilisateur le voie. Un modèle retouché y est montré depuis une copie GLB temporaire. La fenêtre est ensuite indépendante de ce serveur.",
             json!({}), &[], false),
     ]
@@ -561,6 +578,7 @@ impl State {
             "export_model" => self.export(args, progress)?.into(),
             "render" => self.render(args)?,
             "create_lithophane" => self.lithophane(args)?.into(),
+            "export_laser" => laser_export(args)?.into(),
             "show_in_window" => self.show()?.into(),
             _ => bail!("Outil inconnu : {name}"),
         })
@@ -1016,6 +1034,41 @@ impl State {
     }
 }
 
+fn laser_export(args: &Value) -> Result<Value> {
+    use crate::laser::{self, ImageParams, Shading, Stroke};
+    let out: PathBuf = req(args, "output")?;
+    writable(&out, args)?;
+    let stroke = if opt::<bool>(args, "line")?.unwrap_or(false) { Stroke::Line } else { Stroke::Fill };
+    if let Some(text) = opt::<String>(args, "text")? {
+        let (font, data) = laser::font(opt::<String>(args, "font")?.as_deref())?;
+        let polys = laser::text(&data, &text, opt(args, "size_mm")?.unwrap_or(10.0))?;
+        let s = laser::save_vector(&polys, stroke, None, &out)?;
+        return Ok(json!({ "file": out, "font": font, "width_mm": round(s.x), "height_mm": round(s.y), "contours": polys.len() }));
+    }
+    let image: PathBuf = opt(args, "image")?.ok_or_else(|| anyhow!("Donner une image (image) ou un texte (text)"))?;
+    let d = ImageParams::default();
+    let p = ImageParams {
+        width_mm: opt(args, "width_mm")?.unwrap_or(d.width_mm),
+        height_mm: opt(args, "height_mm")?.unwrap_or(0.0),
+        dpi: opt(args, "dpi")?.unwrap_or(d.dpi),
+        shading: match opt::<String>(args, "shading")? {
+            None => d.shading,
+            Some(s) => Shading::parse(&s).ok_or_else(|| anyhow!("Rendu inconnu : {s}"))?,
+        },
+        threshold: opt(args, "threshold")?.unwrap_or(d.threshold),
+        gamma: opt(args, "gamma")?.unwrap_or(d.gamma),
+        invert: opt(args, "invert")?.unwrap_or(false),
+    };
+    let r = laser::save_image(&image, &p, stroke, &out)?;
+    Ok(json!({
+        "file": out,
+        "width_mm": round(r.width_mm),
+        "height_mm": round(r.height_mm),
+        "pixels": r.pixels,
+        "contours": r.contours,
+    }))
+}
+
 /// Le lecteur, le calcul et la progression y écrivent chacun des lignes entières.
 #[derive(Clone, Copy)]
 struct Output;
@@ -1279,7 +1332,8 @@ endsolid t
         let progress = Progress::default();
         for tool in tools() {
             let name = tool["name"].as_str().unwrap();
-            if name == "open_model" || name == "create_lithophane" {
+            // Ne partent pas du modèle ouvert.
+            if name == "open_model" || name == "create_lithophane" || name == "export_laser" {
                 continue;
             }
             let args = json!({ "path": "x.stl", "piece": 1, "target_triangles": 10, "target_faces": 10, "x_mm": 1.0 });
@@ -1287,6 +1341,30 @@ endsolid t
             assert!(error.contains("Aucun modèle") || name == "undo", "{name} : {error}");
         }
         assert!(State::default().call("outil_absent", &json!({}), &progress).unwrap_err().to_string().contains("inconnu"));
+    }
+
+    #[test]
+    fn export_laser_writes_text_and_image_files() {
+        let dir = folder("laser");
+        let progress = Progress::default();
+        let mut state = State::default();
+        let svg = dir.join("texte.svg");
+        let info = state.call("export_laser", &json!({ "text": "Bois", "output": svg, "font": "PoliceQuiNExistePas", "size_mm": 12.0 }), &progress);
+        // Police inconnue : erreur, rien d'écrit.
+        assert!(info.is_err() && !svg.exists());
+        let info = state.call("export_laser", &json!({ "text": "Bois", "output": svg, "size_mm": 12.0 }), &progress).unwrap().data;
+        assert!(info["height_mm"].as_f64().unwrap() > 11.0);
+        assert!(std::fs::read_to_string(&svg).unwrap().contains("<svg"));
+        let png = dir.join("damier.png");
+        image::GrayImage::from_fn(20, 10, |x, _| image::Luma([if x < 10 { 0 } else { 255 }])).save(&png).unwrap();
+        let out = dir.join("damier-laser.png");
+        let info = state.call("export_laser", &json!({ "image": png, "output": out, "width_mm": 25.4, "dpi": 100, "shading": "tramage" }), &progress).unwrap().data;
+        assert_eq!(info["pixels"], json!([100, 50]));
+        let info = state.call("export_laser", &json!({ "image": png, "output": dir.join("damier.dxf"), "width_mm": 40 }), &progress).unwrap().data;
+        assert_eq!(info["contours"], json!(1));
+        let again = state.call("export_laser", &json!({ "image": png, "output": out }), &progress).err().unwrap().to_string();
+        assert!(again.contains("existe déjà"), "{again}");
+        assert!(state.call("export_laser", &json!({ "output": dir.join("rien.svg") }), &progress).is_err());
     }
 
     #[test]

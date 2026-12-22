@@ -1257,3 +1257,191 @@ fn arrows_move_the_piece_without_turning_the_view_and_undo_puts_it_back() {
     assert_eq!(h.app.component_view.moved, None);
     assert!((h.app.component_mesh.as_ref().unwrap().stats().max.z - 13.5).abs() < 1e-4);
 }
+
+#[test]
+fn a_lithophane_is_shown_in_its_frame_without_changing_the_model() {
+    let mut h = Harness::new();
+    let img = image::DynamicImage::ImageLuma8(image::ImageBuffer::from_fn(200, 150, |x, y| {
+        image::Luma([((x as f32 * 0.07).sin() * (y as f32 * 0.05).cos() * 100.0 + 127.0) as u8])
+    }));
+    let params = lithophane::Params { image_w_mm: 87.0, image_h_mm: 68.0, step_mm: 0.5, ..Default::default() };
+    let mut model = cube_model(1.0);
+    model.up = UpAxis::Z;
+    let model = model.with_mesh(lithophane::build(&img, &params).unwrap(), false).recognized();
+    let (ctx, frame) = (h.ctx.clone(), eframe::Frame::_new_kittest());
+    h.app.on_loaded(&ctx, &frame, model);
+    h.app.s.tab = Tab::Lithophane;
+    h.settle();
+    let file = crate::showcase::tests::frame_file();
+    h.app.load_frame(&ctx, file.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.app.framed.is_none() {
+        assert!(std::time::Instant::now() < deadline, "Le cadre n'a pas été lu");
+        h.tick(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::fs::remove_file(&file).ok();
+    let shown = h.app.framed.clone().unwrap();
+    let plate = h.app.model.clone().unwrap();
+    // Le cadre s'ajoute à l'affichage ; le modèle, lui, reste la plaque seule (c'est elle qu'on exporte)
+    assert!(shown.positions.len() > plate.mesh.positions.len());
+    assert!(plate.standing.is_some() && plate.mesh.colors.is_none());
+    assert!(h.app.s.showcase.as_deref() == Some(file.as_path()));
+    h.click("Montrer la plaque dans le cadre");
+    assert!(h.app.framed.is_none());
+    h.click("Montrer la plaque dans le cadre");
+    assert!(h.app.framed.is_some());
+    h.click("Retirer le cadre");
+    assert!(h.app.framed.is_none() && h.app.s.showcase.is_none());
+}
+
+/// Onglet Laser : aperçu du texte, puis d'une image en tracé et en PNG, sans toucher au modèle.
+#[test]
+fn laser_tab_previews_text_and_image() {
+    let mut h = Harness::new();
+    let model = h.app.model.clone().unwrap();
+    h.app.s.laser = Default::default();
+    h.app.s.text.font = "-".into();
+    h.click("Laser");
+    assert!(h.app.s.tab == Tab::Laser);
+    assert!(matches!(h.app.laser_preview(&h.ctx.clone()), laser::Preview::Paths { .. }));
+    let dir = std::env::temp_dir().join(format!("orbite-laser-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = image::GrayImage::from_fn(80, 40, |x, _| image::Luma([if x < 40 { 0 } else { 255 }]));
+    let path = dir.join("moitie.png");
+    img.save(&path).unwrap();
+    h.click("Image");
+    h.app.laser.set_image(path);
+    h.settle();
+    match h.app.laser_preview(&h.ctx.clone()) {
+        laser::Preview::Paths { polys, frame } => {
+            assert_eq!(polys.len(), 1);
+            assert!((frame.x - 100.0).abs() < 1e-6 && (frame.y - 50.0).abs() < 1e-6, "{frame:?}");
+        }
+        _ => panic!("Tracé attendu"),
+    }
+    h.click("PNG");
+    assert!(matches!(h.app.laser_preview(&h.ctx.clone()), laser::Preview::Raster { .. }));
+    assert!(Arc::ptr_eq(&model, h.app.model.as_ref().unwrap()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un cube retouché deux fois, sans vrai calcul.
+fn harness_with_two_edits() -> Harness {
+    let mut h = harness_with_cube();
+    for size in [30., 40.] {
+        let before = h.app.model.clone().unwrap();
+        assert!(h.app.show_model(&h.ctx, &h.frame, Arc::new(cube_model(size))));
+        h.app.history.push(before);
+    }
+    h.settle();
+    h
+}
+
+impl Harness {
+    /// L'utilisateur clique sur la croix de la fenêtre ; vrai si Orbite la retient.
+    fn close_window_is_held(&mut self) -> bool {
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.window_size)), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        self.output.textures_delta.clear();
+        self.output = self.ctx.run_ui(input, |ui| eframe::App::ui(&mut self.app, ui, &mut self.frame));
+        self.sent(&egui::ViewportCommand::CancelClose)
+    }
+
+    fn sent(&self, command: &egui::ViewportCommand) -> bool {
+        self.output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(command))
+    }
+}
+
+#[test]
+fn closing_with_edits_not_exported_asks_first() {
+    let mut h = harness_with_cube();
+    assert!(!h.close_window_is_held(), "rien à perdre : la fenêtre se ferme");
+    let mut h2 = harness_with_two_edits();
+    assert!(h2.close_window_is_held());
+    h2.settle();
+    h2.click("Annuler");
+    assert!(!h2.app.asking() && h2.app.history.len() == 2);
+    assert!(h2.close_window_is_held());
+    h2.settle();
+    h2.click_once("Fermer sans exporter");
+    assert!(h2.sent(&egui::ViewportCommand::Close));
+    assert!(!h2.close_window_is_held(), "la réponse est donnée : la fenêtre se ferme");
+    h = harness_with_two_edits();
+    h.app.undo(&h.ctx, &h.frame);
+    h.app.undo(&h.ctx, &h.frame);
+    assert!(!h.close_window_is_held(), "retouches toutes annulées");
+}
+
+#[test]
+fn opening_another_file_with_edits_asks_first() {
+    let dir = std::env::temp_dir().join(format!("orbite-ouvrir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("autre.stl");
+    crate::export::save(&cube_model(5.).mesh, UpAxis::Z, 1.0, crate::export::Format::StlBinary, &other).unwrap();
+    let mut h = harness_with_two_edits();
+    let edited = h.app.model.clone().unwrap();
+    h.app.open(&h.ctx, other.clone());
+    h.settle();
+    assert!(h.app.loading.is_none() && h.app.asking());
+    h.click("Annuler");
+    assert!(Arc::ptr_eq(h.app.model.as_ref().unwrap(), &edited));
+    h.app.open(&h.ctx, other.clone());
+    h.settle();
+    h.click("Continuer sans exporter");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.app.loading.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        h.settle();
+    }
+    assert_eq!(h.app.model.as_ref().unwrap().name, "autre.stl");
+    // Sans retouche, on ouvre tout de suite
+    h.app.open(&h.ctx, other);
+    assert!(h.app.loading.is_some() && !h.app.asking());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exporting_the_whole_model_counts_as_saved_but_not_a_piece() {
+    let dir = std::env::temp_dir().join(format!("orbite-exporte-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Les deux tétraèdres, après une retouche
+    let mut h = Harness::new();
+    let source = h.app.model.clone().unwrap();
+    let mut model = source.with_mesh(source.mesh.clone(), source.smooth);
+    model.path = dir.join("cube.stl");
+    assert!(h.app.show_model(&h.ctx, &h.frame, Arc::new(model)));
+    h.app.history.push(source);
+    h.click("Morceaux");
+    h.app.s.quick_export = true;
+    h.app.export_piece(&h.ctx, Format::StlBinary, Some(0));
+    h.settle();
+    assert!(dir.join("cube-morceau-1.stl").exists());
+    assert!(h.close_window_is_held(), "un morceau sur deux ne suffit pas");
+    h.settle();
+    h.click("Annuler");
+    h.app.export_piece(&h.ctx, Format::StlBinary, Some(1));
+    h.settle();
+    assert!(!h.close_window_is_held(), "tous les morceaux sont exportés");
+
+    // Autre version, exportée en entier
+    let before = h.app.model.clone().unwrap();
+    let mut model = cube_model(45.);
+    model.path = dir.join("cube.stl");
+    assert!(h.app.show_model(&h.ctx, &h.frame, Arc::new(model)));
+    h.app.history.push(before);
+    assert!(h.close_window_is_held());
+    h.settle();
+    h.click("Annuler");
+    h.app.export(&h.ctx, Format::StlBinary);
+    h.settle();
+    assert!(dir.join("cube.stl").exists());
+    assert!(!h.close_window_is_held(), "le modèle est exporté");
+    // Une nouvelle retouche n'est, elle, dans aucun fichier
+    let before = h.app.model.clone().unwrap();
+    assert!(h.app.show_model(&h.ctx, &h.frame, Arc::new(cube_model(50.))));
+    h.app.history.push(before);
+    assert!(h.close_window_is_held());
+    std::fs::remove_dir_all(dir).unwrap();
+}

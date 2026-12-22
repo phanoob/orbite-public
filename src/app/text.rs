@@ -62,8 +62,48 @@ pub struct TextPicks {
 }
 
 impl App {
+    /// Liste des polices lue une fois, en arrière-plan.
+    pub(super) fn poll_fonts(&mut self, ctx: &egui::Context) {
+        if self.text_picks.fonts.is_none() && self.text_picks.fonts_job.is_none() {
+            let (tx, rx) = channel();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(text3d::system_fonts());
+                ctx2.request_repaint();
+            });
+            self.text_picks.fonts_job = Some(rx);
+        }
+        if let Some(rx) = &self.text_picks.fonts_job
+            && let Ok(fonts) = rx.try_recv()
+        {
+            self.text_picks.fonts = Some(fonts);
+            self.text_picks.fonts_job = None;
+        }
+    }
+
+    /// Choix de la police (partagée par le texte en relief et l'onglet Laser).
+    pub(super) fn font_combo(&mut self, ui: &mut egui::Ui, current: &str) {
+                egui::ComboBox::from_id_salt("police").selected_text(current).width((ui.available_width() - 4.0).clamp(80.0, 210.0)).height(320.0).show_ui(ui, |ui| {
+                    match &self.text_picks.fonts {
+                        None => {
+                            ui.label("Lecture des polices…");
+                        }
+                        Some(fonts) => {
+                            if ui.selectable_label(current == BUILTIN_NAME, BUILTIN_NAME).clicked() {
+                                self.s.text.font = BUILTIN_KEY.into();
+                            }
+                            for (name, _) in fonts {
+                                if ui.selectable_label(*name == *current, name).clicked() {
+                                    self.s.text.font = name.clone();
+                                }
+                            }
+                        }
+                    }
+                });
+    }
+
     /// Police à utiliser : celle choisie, sinon une police grasse du système, sinon celle d'Orbite.
-    fn text_font(&mut self) -> (String, Option<PathBuf>) {
+    pub(super) fn text_font(&mut self) -> (String, Option<PathBuf>) {
         let wanted = &self.s.text.font;
         let Some(fonts) = self.text_picks.fonts.as_ref().filter(|_| wanted != BUILTIN_KEY) else { return (BUILTIN_NAME.into(), None) };
         let index = fonts.iter().position(|(name, _)| !wanted.is_empty() && name == wanted).or_else(|| text3d::preferred(fonts));
@@ -73,7 +113,7 @@ impl App {
         }
     }
 
-    fn font_data(&mut self, path: Option<PathBuf>) -> Result<Arc<Vec<u8>>, String> {
+    pub(super) fn font_data(&mut self, path: Option<PathBuf>) -> Result<Arc<Vec<u8>>, String> {
         let Some(path) = path else { return Ok(Arc::new(text3d::BUILTIN.to_vec())) };
         if let Some((p, data)) = &self.text_picks.data
             && *p == path
@@ -114,22 +154,7 @@ impl App {
             self.text_picks.at = None;
             self.text_picks.model = key;
         }
-        // Liste des polices lue une fois, en arrière-plan.
-        if self.text_picks.fonts.is_none() && self.text_picks.fonts_job.is_none() {
-            let (tx, rx) = channel();
-            let ctx2 = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(text3d::system_fonts());
-                ctx2.request_repaint();
-            });
-            self.text_picks.fonts_job = Some(rx);
-        }
-        if let Some(rx) = &self.text_picks.fonts_job
-            && let Ok(fonts) = rx.try_recv()
-        {
-            self.text_picks.fonts = Some(fonts);
-            self.text_picks.fonts_job = None;
-        }
+        self.poll_fonts(&ctx);
 
         theme::heading(ui, "Texte en relief ou gravé");
         ui.label(
@@ -142,23 +167,7 @@ impl App {
             let (current, _) = self.text_font();
             egui::Grid::new("texte").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
                 ui.label(RichText::new("Police").color(theme::WEAK));
-                egui::ComboBox::from_id_salt("police").selected_text(current.clone()).width((ui.available_width() - 4.0).clamp(80.0, 210.0)).height(320.0).show_ui(ui, |ui| {
-                    match &self.text_picks.fonts {
-                        None => {
-                            ui.label("Lecture des polices…");
-                        }
-                        Some(fonts) => {
-                            if ui.selectable_label(current == BUILTIN_NAME, BUILTIN_NAME).clicked() {
-                                self.s.text.font = BUILTIN_KEY.into();
-                            }
-                            for (name, _) in fonts {
-                                if ui.selectable_label(*name == current, name).clicked() {
-                                    self.s.text.font = name.clone();
-                                }
-                            }
-                        }
-                    }
-                });
+                self.font_combo(ui, &current);
                 ui.end_row();
                 ui.label(RichText::new("Taille").color(theme::WEAK));
                 ui.add(egui::Slider::new(&mut self.s.text.size_mm, 2.0..=60.0).step_by(0.5).max_decimals(1).suffix(" mm"))

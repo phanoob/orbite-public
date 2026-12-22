@@ -140,20 +140,36 @@ fn claim(wanted: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-/// Répare un fichier et écrit le résultat s'il est prêt à imprimer.
+/// Répare un fichier et écrit le résultat s'il est prêt à imprimer. Un fichier qui fait planter
+/// le calcul est noté en échec : les suivants sont traités quand même.
 pub fn repair_file(input: &Path, out_dir: &Path, remove_small: bool, progress: &Progress) -> Entry {
     let start = Instant::now();
-    let mut entry = Entry {
-        file: input.to_path_buf(),
-        outcome: Outcome::Failed,
-        before: 0,
-        after: 0,
-        triangles: 0,
-        shape: String::new(),
-        seconds: 0.0,
-        output: None,
-        detail: String::new(),
-    };
+    crate::import::guarded(|| Ok(repair_one(input, out_dir, remove_small, progress))).unwrap_or_else(|e| Entry {
+        detail: format!("Réparation impossible : {e}"),
+        seconds: start.elapsed().as_secs_f64(),
+        ..Entry::failed(input)
+    })
+}
+
+impl Entry {
+    fn failed(input: &Path) -> Self {
+        Entry {
+            file: input.to_path_buf(),
+            outcome: Outcome::Failed,
+            before: 0,
+            after: 0,
+            triangles: 0,
+            shape: String::new(),
+            seconds: 0.0,
+            output: None,
+            detail: String::new(),
+        }
+    }
+}
+
+fn repair_one(input: &Path, out_dir: &Path, remove_small: bool, progress: &Progress) -> Entry {
+    let start = Instant::now();
+    let mut entry = Entry::failed(input);
     let done = |mut e: Entry, outcome: Outcome, detail: String| {
         e.outcome = outcome;
         e.detail = detail;
@@ -392,6 +408,17 @@ mod tests {
         let entries: Vec<_> = files_in(dir).unwrap().iter().map(|f| repair_file(f, out, true, &progress)).collect();
         write_report(out, &entries).unwrap();
         entries
+    }
+
+    #[test]
+    fn a_file_that_crashes_the_reader_does_not_stop_the_folder() {
+        let dir = fresh_dir("plantage");
+        std::fs::write(dir.join("a-casse.gltf"), crate::import::tests::CRASHING_GLTF).unwrap();
+        export::save(&cube(false), crate::mesh::UpAxis::Z, 1.0, Format::StlBinary, &dir.join("b-bon.stl")).unwrap();
+        let entries = run(&dir, &dir.join(OUTPUT_DIR));
+        assert_eq!(entries.iter().map(|e| e.outcome).collect::<Vec<_>>(), [Outcome::Failed, Outcome::AlreadyReady], "{entries:?}");
+        assert!(entries[0].detail.contains("abîmé"), "{entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

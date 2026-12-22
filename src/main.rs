@@ -12,7 +12,9 @@ mod cost;
 mod cut;
 mod diagnostics;
 mod export;
+mod fenetre;
 mod import;
+mod laser;
 mod lithophane;
 mod mesh;
 mod orient;
@@ -23,6 +25,7 @@ mod plate;
 mod printers;
 mod remesh;
 mod repair;
+mod showcase;
 mod render;
 mod step;
 mod theme;
@@ -44,6 +47,16 @@ fn main() -> eframe::Result {
         })
     {
         std::process::exit(cli(&args));
+    }
+    if args.first().is_some_and(|a| a == "--laser" || a == "--laser-texte") {
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn AttachConsole(pid: u32) -> i32;
+            }
+            unsafe { AttachConsole(u32::MAX) };
+        }
+        std::process::exit(laser::cli(&args));
     }
     if args.first().is_some_and(|a| a == "--mcp") {
         std::process::exit(mcp::run());
@@ -87,8 +100,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Orbite")
             .with_app_id("orbite")
-            .with_inner_size([1320.0, 820.0])
-            .with_min_inner_size([720.0, 460.0])
+            .with_inner_size(fenetre::TAILLE)
+            .with_min_inner_size(fenetre::MINI)
             .with_drag_and_drop(true)
             .with_icon(Arc::new(icon())),
         wgpu_options: egui_wgpu::WgpuConfiguration {
@@ -242,7 +255,7 @@ fn cli(args: &[std::ffi::OsString]) -> i32 {
         unsafe { AttachConsole(u32::MAX) };
     }
     let usage = "Utilisation :\n  orbite <fichier>                      ouvrir dans le visualiseur\n  orbite --info <fichier>               afficher les statistiques\n  orbite --convert <entrée> <sortie>    convertir (format choisi par l'extension, --ascii pour un STL texte)\n  orbite --check <fichier>              contrôler pour l'impression 3D\n  orbite --repair <entrée> <sortie>     réparer (--garder-morceaux : conserve les petits morceaux ; --separer-contacts : séparation microscopique des contacts)\n  orbite --render <entrée> <image.png>  rendu réaliste (--matiere bois|acier|or|cuivre|resine|verre|lithophanie|plastique, --echantillons 256, --taille 1280x800, --vue iso|face|dessus|droite|gauche|arriere|dessous, --contre-jour)\n  orbite --lithophane <image> <sortie> [largeur_mm hauteur_mm cadre_mm profondeur_cadre_mm épaisseur_min épaisseur_max]  lithophanie depuis une image";
-    let usage = format!("{usage}\n  orbite --repair-all <entrée> <sortie>  toutes les étapes du bouton Réparer\n  orbite --repair-local <entrée> <sortie>  corriger les croisements par découpe locale\n  orbite --repair-crossings <entrée> <sortie> [pas_mm]  reconstruire tout le volume (voxel, secours)\n  orbite --repair-envelope <entrée> <sortie>  reconstruire par l'extérieur (intérieur plein, sans tenir compte de l'orientation)\n  --complet : contrôle sans limite de travail (peut être long) ; --progression : afficher les étapes\n  orbite --cut <entrée> <sortie>        couper en deux, écrit sortie-1 et sortie-2 (--axe x|y|z, --position mm, --inclinaison a/b, --sections x,y,z;… îlots à couper, --tenons auto|aucun|N par îlot, --diametre 5, --hauteur 6, --carre, --jeu 0.2, --tenons-cote-positif)\n  orbite --repair-folder <dossier> [sortie]  réparer tous les modèles du dossier (dans le sous-dossier Réparés par défaut, avec un Bilan.csv)\n  orbite --mcp                          serveur MCP (pilotage par un assistant)");
+    let usage = format!("{usage}\n{}\n  orbite --repair-all <entrée> <sortie>  toutes les étapes du bouton Réparer\n  orbite --repair-local <entrée> <sortie>  corriger les croisements par découpe locale\n  orbite --repair-crossings <entrée> <sortie> [pas_mm]  reconstruire tout le volume (voxel, secours)\n  orbite --repair-envelope <entrée> <sortie>  reconstruire par l'extérieur (intérieur plein, sans tenir compte de l'orientation)\n  --complet : contrôle sans limite de travail (peut être long) ; --progression : afficher les étapes\n  orbite --cut <entrée> <sortie>        couper en deux, écrit sortie-1 et sortie-2 (--axe x|y|z, --position mm, --inclinaison a/b, --sections x,y,z;… îlots à couper, --tenons auto|aucun|N par îlot, --diametre 5, --hauteur 6, --carre, --jeu 0.2, --tenons-cote-positif)\n  orbite --repair-folder <dossier> [sortie]  réparer tous les modèles du dossier (dans le sous-dossier Réparés par défaut, avec un Bilan.csv)\n  orbite --mcp                          serveur MCP (pilotage par un assistant)", laser::USAGE);
     if args[0] == "--repair-folder" {
         return batch::cli(args);
     }

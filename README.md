@@ -28,7 +28,7 @@ Les textures (PNG, JPEG, WebP) sont affichées et conservées à l'export en GLB
 - **Naviguer** : clic gauche pour orbiter, clic droit ou molette enfoncée pour déplacer, molette pour zoomer, double-clic ou F pour recadrer.
 - **Vues** : 1 face, 2 dessus, 3 droite, 4 gauche, 5 arrière, 6 dessous, 0 iso.
 - **Affichage** : W arêtes, G grille, O orthographique, L lisse/facettes, I fiche d'informations, R rendu réaliste. Les menus *Affichage* et *Vue* de la barre du haut regroupent ces options.
-- **Panneau Outils** (bouton ⚙) : six onglets — *Modèle* (inspection, morceaux, contrôle pour l'impression 3D, orientation), *Retouche* (dimensions, mesure à taille cible, simplification, remaillage et reconstruction globale de secours), *Apparence*, *Lithophanie*, *Découpe* (couper en deux avec tenons) et *Aide*.
+- **Panneau Outils** (bouton ⚙) : sept onglets — *Modèle* (inspection, morceaux, contrôle pour l'impression 3D, orientation), *Retouche* (dimensions, mesure à taille cible, simplification, remaillage et reconstruction globale de secours), *Apparence*, *Lithophanie*, *Laser* (fichiers pour graveuse laser), *Découpe* (couper en deux avec tenons) et *Aide*.
 - **Exporter** : menu *Exporter*, puis Ctrl+S pour réutiliser le dernier format. L'option *Export express* enregistre directement à côté du fichier d'origine, sans fenêtre.
 
 ### Retoucher le modèle
@@ -143,6 +143,21 @@ L'onglet *Lithophanie* transforme une image (PNG, JPEG ou WebP, à choisir ou à
 
 La plaque s'affiche debout, éclairée par l'arrière dans le rendu réaliste, l'image à l'endroit côté relief. Elle s'exporte à plat, dos sur le plateau, par le menu *Exporter*, et sort « prêt à imprimer » au contrôle. L'orientation enregistrée par les téléphones est respectée, et le transparent compte comme du blanc.
 
+#### Cadre d'aperçu
+
+Pour voir le résultat final, **Choisir le cadre…** (onglet *Lithophanie*) charge le modèle de sa propre boîte ou de son cadre (GLB, OBJ, 3MF…, avec ses textures) et montre la plaque dedans. Le modèle du cadre marque la place de l'image par un rectangle seul (deux triangles qui ne touchent rien, comme l'image posée dans un modèle Blender) : la plaque prend cette place, le cadre est mis à son échelle (en largeur), et le côté du rectangle le plus proche du bord du cadre est l'avant ; si le relief dépasserait, le cadre avance d'autant. Dans le rendu réaliste, le cadre reste opaque avec ses textures et la lumière vient de l'intérieur de la boîte. Le cadre n'est qu'un décor : l'export, le contrôle et les retouches ne concernent que la plaque. Il est gardé d'une session à l'autre ; *Montrer la plaque dans le cadre* l'affiche ou le cache, *Retirer le cadre* l'oublie.
+
+### Gravure laser (bois, cuir, ardoise)
+
+L'onglet *Laser* prépare un fichier pour une graveuse laser (LightBurn, LaserGRBL, xTool Creative Space…), sans toucher au modèle 3D ouvert. Un aperçu à l'échelle, sur fond bois clair, montre le résultat et sa taille en mm.
+
+- **Texte** : taper le texte (plusieurs lignes possibles, centrées), choisir la police (la même liste que pour le texte en relief) et la hauteur des majuscules. Enregistrement en **SVG** ou **DXF**.
+- **Image** (PNG, JPEG, WebP) : largeur gravée, hauteur (0 : selon les proportions ; sinon recadrage au centre, sans déformation), gamma, inversion clair/sombre.
+  - **PNG** : image en points avec sa résolution inscrite dans le fichier (254 dpi par défaut, un point tous les 0,1 mm), pour que le logiciel du laser la pose à la bonne taille. Rendu en **niveaux de gris** (laser à puissance variable), **tramage** (Floyd-Steinberg, points noirs ou blancs) ou **noir et blanc** au seuil choisi.
+  - **SVG / DXF** : l'image est tracée en contours au seuil choisi (finesse 0,1 mm), pour les logos et dessins au trait. Le dessin garde le cadre de l'image : chaque forme reste à sa place.
+
+Conventions : noir = pleine puissance, blanc = laser éteint, le transparent compte comme du blanc. En SVG, *Graver la surface* remplit les formes de noir (gravure en balayage) et *Suivre le contour* les trace d'un trait rouge fin (découpe ou marquage) : le logiciel du laser en fait deux calques. Le DXF (R12, en mm, calque `GRAVURE`) ne porte que des contours fermés, à remplir ou découper dans le logiciel du laser.
+
 ### Explorateur Windows
 
 Onglet *Aide* › *Associer les fichiers 3D* (ou `orbite --register`) : tous les formats lus par Orbite ont un aperçu dans l'explorateur, avec couleurs et textures, et Orbite apparaît dans « Ouvrir avec ». Les extensions sans programme s'ouvrent directement par double-clic ; pour les autres, choisir *Ouvrir avec › Orbite › Toujours*. Tout est enregistré pour l'utilisateur seul, sans droits administrateur, et *Retirer l'association* (`orbite --unregister`) remet les réglages d'avant.
@@ -181,9 +196,12 @@ orbite --lithophane photo.jpg plaque.stl 150 100 2 4 0.8 3.2
 orbite --render photo.jpg apercu.png
 orbite --cut grand.stl morceau.stl --axe z --position 80
 orbite --cut grand.stl morceau.3mf --axe x --position 0 --tenons 2 --diametre 6 --hauteur 8 --jeu 0.15 --carre
+orbite --laser photo.jpg gravure.png --largeur 120 --rendu tramage --dpi 254
+orbite --laser logo.png logo.svg --largeur 80 --seuil 50
+orbite --laser-texte "Atelier Bois" plaque.dxf --taille 15 --police "DejaVu Sans Bold"
 ```
 
-`--simplify` vise un nombre de triangles ; `--remesh` un nombre de faces, avec en option l'angle (en degrés) au-delà duquel une arête est gardée vive. `--check` affiche le bilan pour l'impression 3D ; `--repair` répare puis enregistre (`--garder-morceaux` conserve les petits morceaux et microvolumes attachés ; `--separer-contacts` active la réparation approfondie). `--hollow` évide pour la résine (paroi de 2 mm et 2 trous de 3 mm par défaut ; `--trous 0` : aucun trou) et affiche la résine avant et après, la position des trous et le contrôle. `--render` calcule une image réaliste sans ouvrir de fenêtre : `--matiere` (plastique, bois, acier, or, cuivre, resine, verre, lithophanie), `--vue` (iso, face, dessus, droite, gauche, arriere, dessous), `--contre-jour` pour éclairer par l'arrière. `--lithophane` prend en option, en mm : largeur et hauteur de l'image, largeur et profondeur du cadre, épaisseurs mini et maxi (sans rien : les réglages par défaut ; la largeur seule : la hauteur suit les proportions de l'image) ; `--render` accepte aussi directement une image, et montre sa lithophanie aux réglages par défaut (pour un fichier déjà exporté : `--render plaque.stl apercu.png --matiere lithophanie --vue dessus`). `--cut` coupe en deux et écrit `morceau-1.stl` (côté négatif de l'axe) et `morceau-2.stl` ; options : `--axe x|y|z`, `--position` en mm (par défaut le milieu), `--inclinaison a/b` en degrés, `--sections "x,y,z;x,y,z"` (ne couper que les îlots de la section qui contiennent ces points, en mm), `--tenons auto|aucun|N` (par îlot), `--diametre`, `--hauteur`, `--jeu` (0,2 mm par défaut), `--carre`, `--tenons-cote-positif`, `--ascii`.
+`--simplify` vise un nombre de triangles ; `--remesh` un nombre de faces, avec en option l'angle (en degrés) au-delà duquel une arête est gardée vive. `--check` affiche le bilan pour l'impression 3D ; `--repair` répare puis enregistre (`--garder-morceaux` conserve les petits morceaux et microvolumes attachés ; `--separer-contacts` active la réparation approfondie). `--hollow` évide pour la résine (paroi de 2 mm et 2 trous de 3 mm par défaut ; `--trous 0` : aucun trou) et affiche la résine avant et après, la position des trous et le contrôle. `--render` calcule une image réaliste sans ouvrir de fenêtre : `--matiere` (plastique, bois, acier, or, cuivre, resine, verre, lithophanie), `--vue` (iso, face, dessus, droite, gauche, arriere, dessous), `--contre-jour` pour éclairer par l'arrière. `--lithophane` prend en option, en mm : largeur et hauteur de l'image, largeur et profondeur du cadre, épaisseurs mini et maxi (sans rien : les réglages par défaut ; la largeur seule : la hauteur suit les proportions de l'image) ; `--render` accepte aussi directement une image, et montre sa lithophanie aux réglages par défaut (pour un fichier déjà exporté : `--render plaque.stl apercu.png --matiere lithophanie --vue dessus`). `--cut` coupe en deux et écrit `morceau-1.stl` (côté négatif de l'axe) et `morceau-2.stl` ; options : `--axe x|y|z`, `--position` en mm (par défaut le milieu), `--inclinaison a/b` en degrés, `--sections "x,y,z;x,y,z"` (ne couper que les îlots de la section qui contiennent ces points, en mm), `--tenons auto|aucun|N` (par îlot), `--diametre`, `--hauteur`, `--jeu` (0,2 mm par défaut), `--carre`, `--tenons-cote-positif`, `--ascii`. `--laser` écrit une image pour graveuse laser, au format de l'extension (`.png` en points, `.svg` ou `.dxf` en contours tracés) ; options : `--largeur` et `--hauteur` en mm, `--dpi`, `--rendu gris|tramage|seuil`, `--seuil` en %, `--gamma`, `--inverser`, `--contour` (SVG : trait rouge au lieu du remplissage). `--laser-texte` écrit un texte en `.svg` ou `.dxf` (`--taille` : hauteur des majuscules en mm, `--police` : nom ou fichier de police, `--contour`).
 
 ### Pilotage par un assistant (MCP)
 
@@ -209,6 +227,7 @@ Un seul modèle est ouvert à la fois. Rien n'est écrit sur le disque avant `ex
 | `export_model` | Enregistrer le modèle ou un morceau, format choisi par l'extension |
 | `render` | Rendu réaliste, renvoyé dans la réponse : vue, angles, cadrage sur un point, matière |
 | `create_lithophane` | Créer une lithophanie depuis une image |
+| `export_laser` | Fichier pour graveuse laser depuis un texte ou une image : PNG en niveaux de gris, tramage ou noir et blanc, ou SVG / DXF en mm |
 | `show_in_window` | Montrer le modèle dans une fenêtre Orbite, indépendante du serveur |
 
 Les calculs longs envoient leur progression et s'annulent par `notifications/cancelled`. Le serveur ne pilote pas une fenêtre déjà ouverte.

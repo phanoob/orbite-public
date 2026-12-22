@@ -26,7 +26,7 @@ pub enum Style {
 }
 
 /// Contours des lettres, en mm, centrés sur l'origine : chaque contour est fermé (le dernier point
-/// rejoint le premier), le plein suit la règle du nombre d'enroulements non nul.
+/// rejoint le premier sans le répéter), le plein suit la règle du nombre d'enroulements non nul.
 pub fn outline(font: &[u8], text: &str, cap_mm: f64, spacing: f64) -> Result<Vec<Vec<DVec2>>> {
     let font = FontRef::from_index(font, 0).context("Police illisible")?;
     let metrics = font.metrics(Size::unscaled(), LocationRef::default());

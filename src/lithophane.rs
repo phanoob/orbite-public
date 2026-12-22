@@ -50,7 +50,7 @@ pub fn is_image(path: &Path) -> bool {
         .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn load_image(path: &Path) -> Result<DynamicImage> {
+pub(crate) fn load_image(path: &Path) -> Result<DynamicImage> {
     let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     // Les photos de téléphone sont souvent enregistrées couchées
     let orientation = decoder.orientation()?;

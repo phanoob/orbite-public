@@ -172,6 +172,8 @@ struct Surf {
     albedo: vec3<f32>,
     metal: f32,
     rough: f32,
+    // Décor d'aperçu (cadre autour d'une lithophanie) : opaque, avec sa couleur et sa texture
+    decor: bool,
 };
 
 fn srgb(c: vec3<f32>) -> vec3<f32> {
@@ -237,7 +239,7 @@ fn wood(p: vec3<f32>, base: vec3<f32>) -> vec3<f32> {
 }
 
 fn scene(o: vec3<f32>, d: vec3<f32>) -> Surf {
-    var s = Surf(0u, 1e30, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0.0, 1.0);
+    var s = Surf(0u, 1e30, vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0.0, 1.0, false);
     // Sol, vu d'en haut seulement ; pas de sol en contre-jour
     if d.y < 0.0 && o.y > u.floor.y && u.back.w <= 0.0 {
         s.t = (u.floor.y - o.y) / d.y;
@@ -293,7 +295,9 @@ fn scene(o: vec3<f32>, d: vec3<f32>) -> Surf {
         }
         s.ng = normalize((u.model * vec4(ng, 0.0)).xyz);
         s.ns = normalize((u.model * vec4(ns, 0.0)).xyz);
-        if u.base_color.w > 0.5 {
+        // Alpha de 1/255 au sommet : décor (valeur que les fichiers n'emploient pas)
+        s.decor = abs(unpack4x8unorm(colors[t.x]).a * 255.0 - 1.0) < 0.5;
+        if u.base_color.w > 0.5 || s.decor {
             let c0 = unpack4x8unorm(colors[t.x]).rgb;
             let c1 = unpack4x8unorm(colors[t.y]).rgb;
             let c2 = unpack4x8unorm(colors[t.z]).rgb;
@@ -306,7 +310,7 @@ fn scene(o: vec3<f32>, d: vec3<f32>) -> Surf {
         } else {
             s.albedo = u.base_color.rgb;
         }
-        if u.mat.w > 0.5 {
+        if u.mat.w > 0.5 && !s.decor {
             s.albedo = wood(o + d * h.t, s.albedo);
         }
     } else if s.kind == 2u {
@@ -481,8 +485,13 @@ fn radiance(o0: vec3<f32>, d0: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     // Le chemin n'a fait que traverser : ce qu'il voit au bout, c'est le fond
     var through = true;
     var bounces = 0;
+    // Le chemin a traversé la plaque : derrière, la lampe de la boîte, pas le fond du décor
+    var crossed = false;
     for (var depth = 0; depth < MAX_PATH; depth++) {
-        let s = scene(o, d);
+        var s = scene(o, d);
+        if crossed && s.kind == 1u && s.decor {
+            s.kind = 0u;
+        }
         if inside {
             if s.kind == 1u {
                 thr *= exp(-sigma * s.t);
@@ -532,7 +541,7 @@ fn radiance(o0: vec3<f32>, d0: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
         let p = s.p + s.ng * eps;
 
         // Translucide : la lumière entre ou se réfléchit sur une micro-facette
-        if s.kind == 1u && trans > 0.0 && rand() < trans * (1.0 - s.metal) {
+        if s.kind == 1u && !s.decor && trans > 0.0 && rand() < trans * (1.0 - s.metal) {
             let a2 = m.alpha * m.alpha;
             let r2 = rand();
             let phi = 2.0 * PI * rand();
@@ -570,6 +579,7 @@ fn radiance(o0: vec3<f32>, d0: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
                     sigma = u.medium.x * (1.0 - 2.0 * log(max(s.albedo, vec3(0.01))));
                 }
                 inside = !inside;
+                crossed = true;
                 o = s.p - s.ng * eps;
             } else {
                 o = p;

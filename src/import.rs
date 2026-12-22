@@ -2,7 +2,7 @@
 
 use crate::mesh::{Mesh, Model, PartColor, PbrMaps, Texture, UpAxis, Welder};
 use anyhow::{Context, Result, anyhow, bail};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{DVec3, Mat3, Mat4, Vec3};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -13,7 +13,19 @@ pub const EXTENSIONS: &[&str] = &[
     "stl", "obj", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "ply", "3mf", "off", "step", "stp",
 ];
 
+/// Lit un modèle. Un fichier abîmé peut faire planter une des bibliothèques de lecture : c'est
+/// alors une erreur comme une autre, pas la fin du programme ni un chargement sans fin.
 pub fn load(path: &Path) -> Result<Model> {
+    guarded(|| read(path))
+}
+
+/// Lance `work` ; un plantage devient une erreur.
+pub fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow!("le fichier est abîmé ou contient un cas imprévu")))
+}
+
+fn read(path: &Path) -> Result<Model> {
     let t0 = Instant::now();
     let ext = path
         .extension()
@@ -56,7 +68,7 @@ pub fn load(path: &Path) -> Result<Model> {
             (m, "USD", up, smooth)
         }
         "off" => (
-            load_off(&std::fs::read_to_string(path)?)?,
+            load_off(&decoded(&std::fs::read(path)?))?,
             "OFF",
             UpAxis::Z,
             false,
@@ -94,7 +106,25 @@ pub fn load(path: &Path) -> Result<Model> {
     })
 }
 
+/// Texte d'un fichier, même enregistré par un ancien logiciel : s'il n'est pas en UTF-8, ses
+/// accents sont lus en Latin-1 (les noms seuls en contiennent, jamais les nombres).
+fn decoded(data: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(data) {
+        Ok(text) => text.into(),
+        Err(_) => data.iter().map(|&b| b as char).collect::<String>().into(),
+    }
+}
+
 // ---------------------------------------------------------------- STL
+
+/// STL en texte ? Beaucoup de STL binaires commencent aussi par « solid » : il faut en plus y
+/// trouver la première facette, ou la fin d'un modèle vide.
+fn is_ascii_stl(data: &[u8]) -> bool {
+    let start = data.trim_ascii_start();
+    let start = start[..start.len().min(4096)].to_ascii_lowercase();
+    let has = |word: &[u8]| start.windows(word.len()).any(|w| w == word);
+    start.starts_with(b"solid") && (has(b"facet") || has(b"endsolid"))
+}
 
 fn load_stl(data: &[u8]) -> Result<Mesh> {
     let binary = data.len() >= 84 && {
@@ -102,7 +132,7 @@ fn load_stl(data: &[u8]) -> Result<Mesh> {
         84 + n * 50 == data.len()
     };
     let mut w;
-    if binary || !data.trim_ascii_start().starts_with(b"solid") {
+    if binary || !is_ascii_stl(data) {
         if data.len() < 84 {
             bail!("Fichier STL trop court");
         }
@@ -119,11 +149,11 @@ fn load_stl(data: &[u8]) -> Result<Mesh> {
             }
         }
     } else {
-        let text = std::str::from_utf8(data).context("STL ASCII illisible")?;
+        let text = decoded(data);
         w = Welder::with_capacity(data.len() / 200);
         let mut it = text.split_ascii_whitespace();
         while let Some(tok) = it.next() {
-            if tok == "vertex" {
+            if tok.eq_ignore_ascii_case("vertex") {
                 let mut p = [0.0f32; 3];
                 for c in &mut p {
                     *c = it
@@ -151,10 +181,21 @@ fn load_obj(path: &Path) -> Result<(Mesh, bool)> {
         ignore_points: true,
         ignore_lines: true,
     };
-    let (models, materials) =
-        tobj::load_obj(path, &opts).map_err(|e| anyhow!("OBJ illisible : {e}"))?;
-    let materials = materials.unwrap_or_default();
     let dir = path.parent().unwrap_or(Path::new("."));
+    let load_mtl = |name: &Path| {
+        let data = std::fs::read(dir.join(name)).map_err(|_| tobj::LoadError::OpenFileFailed)?;
+        tobj::load_mtl_buf(&mut decoded(&data).as_bytes())
+    };
+    let file = std::fs::File::open(path)?;
+    let read = match tobj::load_obj_buf(&mut std::io::BufReader::new(file), &opts, load_mtl) {
+        // Une ligne n'est pas en UTF-8 : relire tout le fichier avec ses accents convertis.
+        Err(tobj::LoadError::ReadError) => {
+            tobj::load_obj_buf(&mut decoded(&std::fs::read(path)?).as_bytes(), &opts, load_mtl)
+        }
+        read => read,
+    };
+    let (models, materials) = read.map_err(|e| anyhow!("OBJ illisible : {e}"))?;
+    let materials = materials.unwrap_or_default();
     // Textures des matériaux (map_Kd), décodées en parallèle
     let files: Vec<Option<std::path::PathBuf>> = materials
         .iter()
@@ -178,7 +219,6 @@ fn load_obj(path: &Path) -> Result<(Mesh, bool)> {
     let mut faces = Vec::new();
     for m in &models {
         let mm = &m.mesh;
-        let indices = fan_triangulate(&mm.indices, &mm.face_arities, &mut faces);
         let pos: Vec<[f32; 3]> = mm
             .positions
             .as_chunks::<3>()
@@ -186,6 +226,7 @@ fn load_obj(path: &Path) -> Result<(Mesh, bool)> {
             .iter()
             .map(|c| [c[0], c[1], c[2]])
             .collect();
+        let indices = triangulate(&pos, &mm.indices, &mm.face_arities, &mut faces);
         let nrm: Vec<[f32; 3]> = mm
             .normals
             .as_chunks::<3>()
@@ -253,9 +294,9 @@ fn load_obj(path: &Path) -> Result<(Mesh, bool)> {
     Ok((mesh, smooth))
 }
 
-/// Découpe les polygones en triangles (en éventail) ; note la taille des quads et triangles
+/// Découpe les polygones en triangles ; note la taille des quads et triangles
 /// dans `sizes` (un polygone plus grand compte pour plusieurs triangles).
-fn fan_triangulate(indices: &[u32], arities: &[u32], sizes: &mut Vec<u8>) -> Vec<u32> {
+fn triangulate(pos: &[[f32; 3]], indices: &[u32], arities: &[u32], sizes: &mut Vec<u8>) -> Vec<u32> {
     if arities.is_empty() {
         sizes.extend(std::iter::repeat_n(3, indices.len() / 3));
         return indices[..indices.len() / 3 * 3].to_vec();
@@ -269,9 +310,7 @@ fn fan_triangulate(indices: &[u32], arities: &[u32], sizes: &mut Vec<u8>) -> Vec
         if n < 3 {
             continue;
         }
-        for k in 1..n - 1 {
-            out.extend_from_slice(&[f[0], f[k], f[k + 1]]);
-        }
+        push_polygon(pos, f, &mut out);
         if n == 4 {
             sizes.push(4);
         } else {
@@ -279,6 +318,77 @@ fn fan_triangulate(indices: &[u32], arities: &[u32], sizes: &mut Vec<u8>) -> Vec
         }
     }
     out
+}
+
+/// Ajoute les `f.len() - 2` triangles d'un polygone. L'éventail depuis le premier sommet suffit
+/// presque toujours ; sur une face creuse (en U, en L…) il sortirait de la face ou se replierait,
+/// il faut alors la découper autrement. Un quad reste toujours un éventail, au besoin depuis son
+/// deuxième sommet : `Mesh::polygons` compte dessus.
+fn push_polygon(pos: &[[f32; 3]], f: &[u32], out: &mut Vec<u32>) {
+    let n = f.len();
+    let fan = |out: &mut Vec<u32>, start: usize| {
+        for k in 1..n.saturating_sub(1) {
+            out.extend_from_slice(&[f[start], f[(start + k) % n], f[(start + k + 1) % n]]);
+        }
+    };
+    // Un sommet absent du fichier : ces triangles seront écartés par `sanitize`.
+    if n <= 3 || f.iter().any(|&i| i as usize >= pos.len()) {
+        return fan(out, 0);
+    }
+    let at = |i: usize| Vec3::from(pos[f[i % n] as usize]).as_dvec3();
+    let cross = |a: usize, b: usize, c: usize| (at(b) - at(a)).cross(at(c) - at(a));
+    // Normale moyenne de la face, et surface en dessous de laquelle un triangle est plat
+    let normal: DVec3 = (1..n - 1).map(|k| cross(0, k, k + 1)).sum();
+    let Some(normal) = normal.try_normalize() else { return fan(out, 0) };
+    let eps = (1..n).map(|k| (at(k) - at(0)).length_squared()).fold(0.0, f64::max) * 1e-10;
+    let fan_fits = |s: usize| (1..n - 1).all(|k| cross(s, s + k, s + k + 1).dot(normal) > eps);
+    if fan_fits(0) {
+        fan(out, 0);
+    } else if n == 4 {
+        fan(out, usize::from(fan_fits(1)));
+    } else {
+        let u = normal.any_orthonormal_vector();
+        let v = normal.cross(u);
+        let flat: Vec<[f64; 2]> = (0..n).map(|k| at(k) - at(0)).map(|q| [q.dot(u), q.dot(v)]).collect();
+        cut_ears(&flat, f, eps, out);
+    }
+}
+
+/// Deux fois l'aire signée du triangle `abc`, positive dans le sens du polygone.
+fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Découpe un polygone creux « oreille » par « oreille » : un coin saillant dont le triangle ne
+/// contient aucun autre sommet. Un coin plat attend, pour ne pas donner un triangle sans surface.
+fn cut_ears(p: &[[f64; 2]], f: &[u32], eps: f64, out: &mut Vec<u32>) {
+    let mut left: Vec<usize> = (0..p.len()).collect();
+    // Limite de travail : seul un fichier abîmé, à la face démesurée, peut l'atteindre.
+    let mut work = 200_000_000usize;
+    let mut i = 0;
+    while left.len() > 3 {
+        let n = left.len();
+        let corner = |i: usize| [left[(i + n - 1) % n], left[i % n], left[(i + 1) % n]];
+        let ear = (i..i + n).find(|&i| {
+            let [a, b, c] = corner(i).map(|k| p[k]);
+            if turn(a, b, c) <= eps || work == 0 {
+                return false;
+            }
+            work = work.saturating_sub(n);
+            // Un sommet posé au même endroit qu'un coin (pont vers un trou) ne gêne pas.
+            !left.iter().map(|&k| p[k]).any(|q| {
+                q != a && q != b && q != c
+                    && turn(a, b, q) >= -eps && turn(b, c, q) >= -eps && turn(c, a, q) >= -eps
+            })
+        });
+        // Polygone qui se croise lui-même : retirer un coin quand même, le bilan le signalera.
+        let at = ear.unwrap_or(i) % n;
+        out.extend(corner(at).map(|k| f[k]));
+        left.remove(at);
+        // Sauter un coin évite de tout découper en pointes depuis le même sommet.
+        i = (at + 1) % left.len();
+    }
+    out.extend(left.iter().map(|&k| f[k]));
 }
 
 /// Chemin du fichier d'une ligne « map_Kd » (qui peut contenir des options comme « -bm 1 »).
@@ -1062,13 +1172,11 @@ fn usd_mesh(ctx: &mut UsdCtx, prim: &openusd::usd::Prim, mat: Mat4, out: &mut Me
                     }
                     face_vs.push(id);
                 }
-                // Éventail : la plupart des faces USD sont convexes
-                for j in 1..face_vs.len().saturating_sub(1) {
-                    let (a, b, c) = (face_vs[0], face_vs[j], face_vs[j + 1]);
-                    if flip {
-                        idx.extend_from_slice(&[a, c, b]);
-                    } else {
-                        idx.extend_from_slice(&[a, b, c]);
+                let first = idx.len();
+                push_polygon(&pos, &face_vs, &mut idx);
+                if flip {
+                    for t in idx[first..].as_chunks_mut::<3>().0 {
+                        t.swap(1, 2);
                     }
                 }
             }
@@ -1293,7 +1401,7 @@ fn load_ply(data: &[u8]) -> Result<(Mesh, bool)> {
         .windows(10)
         .position(|w| w == b"end_header")
         .ok_or_else(|| anyhow!("En-tête PLY absent"))?;
-    let header = std::str::from_utf8(&data[..end]).context("En-tête PLY illisible")?;
+    let header = decoded(&data[..end]);
     let mut body = end + 10;
     while body < data.len() && (data[body] == b'\r' || data[body] == b'\n' || data[body] == b' ') {
         body += 1;
@@ -1341,9 +1449,9 @@ fn load_ply(data: &[u8]) -> Result<(Mesh, bool)> {
         }
     }
     let ascii_text = if let PlyFmt::Ascii = fmt {
-        std::str::from_utf8(&data[body..]).context("PLY ASCII illisible")?
+        decoded(&data[body..])
     } else {
-        ""
+        "".into()
     };
     let mut r = PlyReader {
         data,
@@ -1354,7 +1462,8 @@ fn load_ply(data: &[u8]) -> Result<(Mesh, bool)> {
     let mut pos = Vec::new();
     let mut nrm = Vec::new();
     let mut col = Vec::new();
-    let mut idx = Vec::new();
+    // Découpées à la fin : rien n'oblige les sommets à venir avant les faces.
+    let (mut corners, mut arities) = (Vec::new(), Vec::new());
     for e in &elems {
         let find = |n: &str| e.props.iter().position(|p| p.name == n);
         let (xi, yi, zi) = (find("x"), find("y"), find("z"));
@@ -1400,12 +1509,12 @@ fn load_ply(data: &[u8]) -> Result<(Mesh, bool)> {
                     col.push([c(vals[r_]), c(vals[g_]), c(vals[b_]), 255]);
                 }
             } else if e.name == "face" && list.len() >= 3 {
-                for k in 1..list.len() - 1 {
-                    idx.extend_from_slice(&[list[0], list[k], list[k + 1]]);
-                }
+                corners.extend_from_slice(&list);
+                arities.push(list.len() as u32);
             }
         }
     }
+    let idx = triangulate(&pos, &corners, &arities, &mut Vec::new());
     let smooth = nrm.len() == pos.len();
     let mut m = Mesh::default();
     let color = if col.len() == pos.len() && !col.is_empty() {
@@ -1757,9 +1866,7 @@ fn load_off(text: &str) -> Result<Mesh> {
             continue;
         }
         let f: Vec<u32> = v[1..=n].iter().map(|x| *x as u32).collect();
-        for k in 1..n - 1 {
-            idx.extend_from_slice(&[f[0], f[k], f[k + 1]]);
-        }
+        push_polygon(&pos, &f, &mut idx);
         if v.len() >= n + 4 {
             let s = if v[n + 1..n + 4].iter().any(|x| *x > 1.0) {
                 1.0
@@ -1791,4 +1898,185 @@ fn load_off(text: &str) -> Result<Mesh> {
     };
     m.append(&pos, None, color, &idx);
     Ok(m)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Dossier d'essai vide, propre à chaque test.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("orbite-import-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open(dir: &Path, name: &str, data: impl AsRef<[u8]>) -> Result<Model> {
+        std::fs::write(dir.join(name), data).unwrap();
+        load(&dir.join(name))
+    }
+
+    /// Triangles d'un polygone plat, avec la somme de leurs aires (négatives si à l'envers).
+    fn cut(p: &[[f32; 2]]) -> (Vec<[u32; 3]>, Vec<f64>) {
+        let pos: Vec<[f32; 3]> = p.iter().map(|c| [c[0], c[1], 7.0]).collect();
+        let f: Vec<u32> = (0..p.len() as u32).collect();
+        let mut out = Vec::new();
+        push_polygon(&pos, &f, &mut out);
+        let at = |i: u32| p[i as usize].map(f64::from);
+        let tris = out.as_chunks::<3>().0.to_vec();
+        let areas = tris.iter().map(|t| turn(at(t[0]), at(t[1]), at(t[2])) / 2.0).collect();
+        (tris, areas)
+    }
+
+    const U: [[f32; 2]; 8] = [[0., 0.], [30., 0.], [30., 30.], [20., 30.], [20., 10.], [10., 10.], [10., 30.], [0., 30.]];
+
+    #[test]
+    fn hollow_faces_are_cut_inside_their_outline() {
+        // Un U depuis chacun de ses sommets
+        for start in 0..U.len() {
+            let mut p = U;
+            p.rotate_left(start);
+            let (tris, areas) = cut(&p);
+            assert_eq!(tris.len(), 6);
+            assert!(areas.iter().all(|&a| a > 0.0), "{start} : {areas:?}");
+            assert!((areas.iter().sum::<f64>() - 700.0).abs() < 1e-6, "{start} : {areas:?}");
+        }
+        // Quad en pointe de flèche : deux triangles à l'endroit, quel que soit le départ
+        for start in 0..4 {
+            let mut p = [[0., 0.], [10., 5.], [0., 10.], [3., 5.]];
+            p.rotate_left(start);
+            let (tris, areas) = cut(&p);
+            assert_eq!(tris.len(), 2);
+            assert!(areas.iter().all(|&a| a > 0.0), "{start} : {areas:?}");
+            assert_eq!((tris[0][0], tris[0][2]), (tris[1][0], tris[1][1]), "toujours un éventail");
+        }
+        // Un milieu d'arête : aucun triangle plat
+        let (_, areas) = cut(&[[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]]);
+        assert!(areas.iter().all(|&a| a > 1.0), "{areas:?}");
+        // Un trou carré relié au bord par un pont (deux sommets posés au même endroit)
+        let ring = [
+            [0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 0.],
+            [10., 10.], [10., 20.], [20., 20.], [20., 10.], [10., 10.],
+        ];
+        let (tris, areas) = cut(&ring);
+        assert_eq!(tris.len(), 8);
+        assert!(areas.iter().all(|&a| a >= 0.0), "{areas:?}");
+        assert!((areas.iter().sum::<f64>() - 800.0).abs() < 1e-6, "{areas:?}");
+    }
+
+    #[test]
+    fn ordinary_faces_keep_the_same_triangles() {
+        let hexagon: Vec<[f32; 2]> = (0..6).map(|k| (k as f32).to_radians() * 60.0).map(|a| [a.cos(), a.sin()]).collect();
+        assert_eq!(cut(&hexagon).0, [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]]);
+        assert_eq!(cut(&[[0., 0.], [2., 0.], [2., 1.], [0., 1.]]).0, [[0, 1, 2], [0, 2, 3]]);
+        // Sommet absent, ou face sans surface : rien ne plante, le compte reste juste
+        let mut out = Vec::new();
+        push_polygon(&[[0.0; 3]; 4], &[0, 1, 2, 3, 9], &mut out);
+        push_polygon(&[[0.0; 3]; 5], &[0, 1, 2, 3, 4], &mut out);
+        assert_eq!(out.len(), 18);
+    }
+
+    /// La pièce en U de 10 mm de haut : (sommets, faces).
+    fn u_part() -> (Vec<[f32; 3]>, Vec<Vec<usize>>) {
+        let n = U.len();
+        let points = [0.0, 10.0].iter().flat_map(|&z| U.iter().map(move |p| [p[0], p[1], z])).collect();
+        let mut faces = vec![(0..n).rev().collect::<Vec<_>>(), (n..2 * n).collect()];
+        faces.extend((0..n).map(|k| vec![k, (k + 1) % n, (k + 1) % n + n, k + n]));
+        (points, faces)
+    }
+
+    #[test]
+    fn a_hollow_part_stays_healthy_in_every_format() {
+        let dir = folder("creux");
+        let (points, faces) = u_part();
+        let xyz: String = points.iter().map(|p| format!("{} {} {}\n", p[0], p[1], p[2])).collect();
+        let row = |f: &Vec<usize>| f.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        let rows: String = faces.iter().map(|f| format!("{} {}\n", f.len(), row(f).join(" "))).collect();
+        let obj: String = points.iter().map(|p| format!("v {} {} {}\n", p[0], p[1], p[2]))
+            .chain(faces.iter().map(|f| format!("f {}\n", f.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(" "))))
+            .collect();
+        let ply = format!("ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nelement face {}\nproperty list uchar int vertex_indices\nend_header\n{xyz}{rows}", points.len(), faces.len());
+        let off = format!("OFF\n{} {} 0\n{xyz}{rows}", points.len(), faces.len());
+        let usda = |more: &str| format!(
+            "#usda 1.0\n(\n    metersPerUnit = 0.001\n    upAxis = \"Z\"\n)\ndef Mesh \"U\"\n{{\n    point3f[] points = [{}]\n    int[] faceVertexCounts = [{}]\n    int[] faceVertexIndices = [{}]\n{more}}}\n",
+            points.iter().map(|p| format!("({}, {}, {})", p[0], p[1], p[2])).collect::<Vec<_>>().join(", "),
+            faces.iter().map(|f| f.len().to_string()).collect::<Vec<_>>().join(", "),
+            faces.iter().flat_map(row).collect::<Vec<_>>().join(", "),
+        );
+        for (name, text) in [("u.obj", obj), ("u.ply", ply), ("u.off", off), ("u.usda", usda(""))] {
+            let model = open(&dir, name, text).unwrap();
+            let report = crate::repair::check(&model.mesh);
+            assert!(report.printable(), "{name} : {report:?}");
+            assert_eq!(model.mesh.triangle_count(), 28, "{name}");
+        }
+        // Faces notées dans l'autre sens : retournées à la lecture, triangle par triangle
+        let turned = open(&dir, "gauche.usda", usda("    uniform token orientation = \"leftHanded\"\n")).unwrap();
+        let right = load(&dir.join("u.usda")).unwrap();
+        for (a, b) in turned.mesh.indices.as_chunks::<3>().0.iter().zip(right.mesh.indices.as_chunks::<3>().0) {
+            assert_eq!(*a, [b[0], b[2], b[1]]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const TRIANGLE: &str = "facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 0\nendloop\nendfacet\n";
+
+    /// « é » enregistré sur un seul octet, comme le faisaient les anciens logiciels.
+    fn latin1(text: &str) -> Vec<u8> {
+        text.chars().map(|c| c as u8).collect()
+    }
+
+    #[test]
+    fn old_accents_are_read() {
+        let dir = folder("accents");
+        let stl = format!("solid pièce\n{TRIANGLE}endsolid pièce\n");
+        for (name, data) in [("ancien.stl", latin1(&stl)), ("recent.stl", stl.clone().into_bytes()), ("majuscules.stl", stl.to_ascii_uppercase().into_bytes())] {
+            assert_eq!(open(&dir, name, data).unwrap().mesh.triangle_count(), 1, "{name}");
+        }
+        let ply = "ply\nformat ascii 1.0\ncomment pièce\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n10 0 0\n0 10 0\n3 0 1 2\n";
+        assert_eq!(open(&dir, "ancien.ply", latin1(ply)).unwrap().mesh.triangle_count(), 1);
+
+        // Les couleurs suivent : le nom accentué relie l'OBJ à son fichier de matières
+        std::fs::write(dir.join("matières.mtl"), latin1("newmtl doré\nKd 1 0 0\n")).unwrap();
+        let obj = "# pièce\nmtllib matières.mtl\nv 0 0 0\nv 10 0 0\nv 0 10 0\nusemtl doré\nf 1 2 3\n";
+        let old = open(&dir, "ancien.obj", latin1(obj)).unwrap();
+        assert_eq!(old.mesh.triangle_count(), 1);
+        std::fs::write(dir.join("matières.mtl"), "newmtl doré\nKd 1 0 0\n").unwrap();
+        let new = open(&dir, "recent.obj", obj).unwrap();
+        assert_eq!(old.mesh.colors, new.mesh.colors);
+        assert_eq!(new.mesh.colors.unwrap()[0], [255, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_stl_named_solid_is_not_text() {
+        let dir = folder("solid");
+        let mut data = b"solid export".to_vec();
+        data.resize(80, b' ');
+        data.extend(1u32.to_le_bytes());
+        for c in [0., 0., 1., 0., 0., 0., 10., 0., 0., 0., 10., 0.0f32] {
+            data.extend(c.to_le_bytes());
+        }
+        data.extend([0, 0]);
+        for extra in [0, 2, 40] {
+            let mut data = data.clone();
+            data.resize(data.len() + extra, 0);
+            assert_eq!(open(&dir, "piece.stl", data).unwrap().mesh.triangle_count(), 1, "{extra} octets en trop");
+        }
+        assert!(open(&dir, "vide.stl", "solid vide\nendsolid vide\n").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ce glTF désigne des sommets qui n'existent pas : la bibliothèque de lecture plante dessus.
+    pub(crate) const CRASHING_GLTF: &str = r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":9}}]}]}"#;
+
+    #[test]
+    fn a_crash_while_reading_is_an_error() {
+        let dir = folder("plantage");
+        std::fs::write(dir.join("a.gltf"), CRASHING_GLTF).unwrap();
+        assert!(std::panic::catch_unwind(|| read(&dir.join("a.gltf"))).is_err(), "ce fichier ne fait plus planter la lecture : en trouver un autre");
+        let error = load(&dir.join("a.gltf")).err().unwrap().to_string();
+        assert!(error.contains("abîmé"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

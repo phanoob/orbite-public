@@ -4,10 +4,13 @@
 mod fbx;
 
 use crate::mesh::{Mesh, Part, UpAxis};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Format {
@@ -111,12 +114,14 @@ pub fn save(mesh: &Mesh, up: UpAxis, unit_mm: f32, format: Format, path: &Path) 
     let scale = if format == Format::Glb { 1.0 } else { unit_mm };
     let mesh = mesh.transformed(up, format.up().unwrap_or(up), scale);
     let mesh = &*mesh;
-    let file = std::fs::File::create(path)?;
-    let mut w = BufWriter::with_capacity(1 << 20, file);
+    // Fichiers écrits à côté d'un OBJ (matières, images), mis en place juste avant lui.
+    let mut beside = Vec::new();
+    let mut draft = Draft::new(path)?;
+    let mut w = BufWriter::with_capacity(1 << 20, &mut draft.file);
     match format {
         Format::StlBinary => stl_binary(mesh, &mut w)?,
         Format::StlAscii => stl_ascii(mesh, &mut w)?,
-        Format::Obj => obj(mesh, &mut w, path)?,
+        Format::Obj => beside = obj(mesh, &mut w, path)?,
         Format::Glb => glb(mesh, f64::from(unit_mm) / 1000.0, &mut w)?,
         Format::Fbx => fbx::save(mesh, &mut w, path)?,
         Format::Ply => ply(mesh, &mut w)?,
@@ -125,7 +130,56 @@ pub fn save(mesh: &Mesh, up: UpAxis, unit_mm: f32, format: Format, path: &Path) 
         Format::Off => off(mesh, &mut w)?,
     }
     w.flush()?;
-    Ok(())
+    drop(w);
+    for file in beside {
+        file.finish()?;
+    }
+    draft.finish()
+}
+
+/// Écrit un fichier d'un coup : l'ancien reste entier si l'écriture échoue.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut draft = Draft::new(path)?;
+    draft.file.write_all(bytes)?;
+    draft.finish()
+}
+
+/// Fichier en cours d'écriture, à côté de sa destination. Il ne la remplace qu'une fois complet :
+/// disque plein ou coupure, l'ancien fichier est toujours là.
+struct Draft {
+    file: File,
+    /// Vide une fois le fichier en place.
+    temporary: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl Draft {
+    fn new(path: &Path) -> Result<Draft> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let mut name = path.file_name().context("nom de fichier manquant")?.to_owned();
+        name.push(format!(".orbite-{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        let temporary = path.with_file_name(name);
+        let file = File::create_new(&temporary)?;
+        Ok(Draft { file, temporary: Some(temporary), path: path.to_owned() })
+    }
+
+    fn finish(mut self) -> Result<()> {
+        // Les données d'abord sur le disque : le nom ne doit jamais désigner un fichier vide.
+        self.file.sync_all()?;
+        if let Some(temporary) = &self.temporary {
+            std::fs::rename(temporary, &self.path)?;
+        }
+        self.temporary = None;
+        Ok(())
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary {
+            let _ = std::fs::remove_file(temporary);
+        }
+    }
 }
 
 fn face_normal(m: &Mesh, t: &[u32]) -> [f32; 3] {
@@ -193,23 +247,67 @@ fn textured(m: &Mesh) -> bool {
     m.uvs.is_some() && m.parts.iter().any(|p| p.texture.is_some())
 }
 
-fn obj(m: &Mesh, w: &mut impl Write, path: &Path) -> Result<()> {
-    writeln!(w, "# Exporté par Orbite")?;
+const OBJ_HEADER: &str = "# Exporté par Orbite";
+
+/// Fichiers qu'un OBJ d'Orbite, sur le point d'être remplacé, a écrits à côté de lui : son `.mtl`
+/// et ses images (en minuscules). Eux seuls peuvent être remplacés avec lui.
+fn own_companions(path: &Path) -> HashSet<String> {
+    let read = |p: &Path| {
+        let mut start = Vec::new();
+        File::open(p).ok()?.take(1 << 20).read_to_end(&mut start).ok()?;
+        let text = String::from_utf8_lossy(&start).into_owned();
+        text.starts_with(OBJ_HEADER).then_some(text)
+    };
+    let after = |text: &str, key: &str| -> Vec<String> { text.lines().filter_map(|l| Some(l.strip_prefix(key)?.trim().to_owned())).collect() };
+    let mut own = HashSet::new();
+    let Some(name) = read(path).and_then(|obj| after(&obj, "mtllib ").into_iter().next()) else { return own };
+    if let Some(mtl) = read(&path.with_file_name(&name)) {
+        own.extend(after(&mtl, "map_Kd ").iter().map(|n| n.to_lowercase()));
+        own.insert(name.to_lowercase());
+    }
+    own
+}
+
+/// Nom de base du `.mtl` et des images : celui de l'OBJ, ou « nom-2 », « nom-3 »… si un fichier
+/// qui n'est pas à lui porte déjà un de ces noms.
+fn companion_stem(path: &Path, extensions: &[&str]) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let own = own_companions(path);
+    let free = |name: String| own.contains(&name.to_lowercase()) || !path.with_file_name(name).exists();
+    let mut n = 1;
+    loop {
+        let s = if n == 1 { stem.to_string() } else { format!("{stem}-{n}") };
+        if free(format!("{s}.mtl")) && extensions.iter().enumerate().all(|(k, ext)| free(format!("{s}_texture{k}.{ext}"))) {
+            return s;
+        }
+        n += 1;
+    }
+}
+
+/// Renvoie les fichiers à mettre en place à côté de l'OBJ.
+fn obj(m: &Mesh, w: &mut impl Write, path: &Path) -> Result<Vec<Draft>> {
+    let mut beside = Vec::new();
+    writeln!(w, "{OBJ_HEADER}")?;
     // Avec des textures : fichier .mtl et images écrits à côté
     let tex = textured(m);
     if tex {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let mut mtl = String::from("# Exporté par Orbite\n");
+        let images = m.textures.iter().map(|t| t.file_bytes()).collect::<Result<Vec<_>>>()?;
+        let stem = companion_stem(path, &images.iter().map(|(_, ext)| *ext).collect::<Vec<_>>());
+        let mut add = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut draft = Draft::new(&path.with_file_name(name))?;
+            draft.file.write_all(bytes)?;
+            beside.push(draft);
+            Ok(())
+        };
+        let mut mtl = format!("{OBJ_HEADER}\n");
         mtl += "newmtl sans_texture\nKd 1 1 1\n";
-        for (k, t) in m.textures.iter().enumerate() {
-            let (bytes, ext) = t.file_bytes()?;
+        for (k, (bytes, ext)) in images.iter().enumerate() {
             let name = format!("{stem}_texture{k}.{ext}");
-            std::fs::write(dir.join(&name), &bytes)?;
+            add(&name, bytes)?;
             writeln!(mtl, "\nnewmtl texture{k}\nKd 1 1 1\nmap_Kd {name}")?;
         }
         let mtl_name = format!("{stem}.mtl");
-        std::fs::write(dir.join(&mtl_name), mtl)?;
+        add(&mtl_name, mtl.as_bytes())?;
         writeln!(w, "mtllib {mtl_name}")?;
     }
     let mut line = String::with_capacity(96);
@@ -261,7 +359,7 @@ fn obj(m: &Mesh, w: &mut impl Write, path: &Path) -> Result<()> {
             w.write_all(line.as_bytes())?;
         }
     }
-    Ok(())
+    Ok(beside)
 }
 
 fn srgb_to_linear(c: u8) -> u16 {
@@ -629,6 +727,76 @@ fn usdz(m: &Mesh, w: &mut (impl Write + std::io::Seek)) -> Result<()> {
 mod tests {
     use super::*;
     use crate::repair::check;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orbite-export-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// Un triangle avec une image d'un point.
+    fn textured_triangle(gray: u8) -> Mesh {
+        let mut m = Mesh { positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], indices: vec![0, 1, 2], uvs: Some(vec![[0., 0.], [1., 0.], [0., 1.]]), ..Default::default() };
+        m.recompute_normals();
+        m.textures = vec![std::sync::Arc::new(crate::mesh::Texture { width: 1, height: 1, rgba: vec![gray, gray, gray, 255], encoded: None, pbr: None })];
+        m.parts = vec![Part { first: 0, count: 3, texture: Some(0) }];
+        m
+    }
+
+    #[test]
+    fn obj_never_replaces_files_that_are_not_its_own() {
+        let dir = folder("voisins");
+        let path = dir.join("piece.obj");
+        let export = |gray| save(&textured_triangle(gray), UpAxis::Y, 1.0, Format::Obj, &path).unwrap();
+        std::fs::write(dir.join("piece.mtl"), "newmtl blender").unwrap();
+        std::fs::write(dir.join("piece-2_texture0.png"), "photo").unwrap();
+        // L'OBJ d'un autre logiciel : on accepte de le remplacer, pas ses matières
+        std::fs::write(&path, "mtllib piece.mtl\n").unwrap();
+        export(10);
+        assert_eq!(std::fs::read(dir.join("piece.mtl")).unwrap(), b"newmtl blender");
+        assert_eq!(std::fs::read(dir.join("piece-2_texture0.png")).unwrap(), b"photo");
+        let expected = ["piece-2_texture0.png", "piece-3.mtl", "piece-3_texture0.png", "piece.mtl", "piece.obj"];
+        assert_eq!(names(&dir), expected);
+        let color = || crate::import::load(&path).unwrap().mesh.textures[0].rgba[0];
+        assert_eq!(color(), 10);
+        // Un deuxième export remplace ses propres fichiers, sans en ajouter
+        export(200);
+        assert_eq!(names(&dir), expected);
+        assert_eq!(color(), 200);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_export_keeps_the_old_file() {
+        let dir = folder("echec");
+        let path = dir.join("piece.stl");
+        std::fs::write(&path, b"ancien").unwrap();
+        // Coupure en pleine écriture
+        let mut draft = Draft::new(&path).unwrap();
+        draft.file.write_all(b"moitie").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ancien");
+        drop(draft);
+        assert_eq!((names(&dir), std::fs::read(&path).unwrap()), (vec!["piece.stl".into()], b"ancien".to_vec()));
+        // Erreur en cours de route : une image impossible à écrire arrête l'OBJ et tout ce qui va avec
+        let mut broken = textured_triangle(1);
+        broken.textures = vec![std::sync::Arc::new(crate::mesh::Texture { width: 2, height: 2, rgba: vec![0; 3], encoded: None, pbr: None })];
+        let obj = dir.join("piece.obj");
+        std::fs::write(&obj, b"ancien").unwrap();
+        let failed = crate::import::guarded(|| save(&broken, UpAxis::Y, 1.0, Format::Obj, &obj));
+        assert!(failed.is_err());
+        assert_eq!((names(&dir), std::fs::read(&obj).unwrap()), (vec!["piece.obj".into(), "piece.stl".into()], b"ancien".to_vec()));
+        // Et un export réussi remplace bien l'ancien
+        save(&textured_triangle(1), UpAxis::Z, 1.0, Format::StlBinary, &path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 84 + 50);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Quinze faces très fines de TP_4056.stp réparé, en mm (Z vers le haut).
     const THIN_FACES: [[[f32; 3]; 3]; 15] = [
